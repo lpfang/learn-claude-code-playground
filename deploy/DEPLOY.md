@@ -9,6 +9,7 @@ git clone --recursive https://github.com/lpfang/learn-claude-code-playground.git
 cd /opt/lcc
 cp .env.example .env
 # 编辑 .env：
+#   UPSTREAM_BASE_URL 模型服务的 Anthropic 兼容接口地址
 #   UPSTREAM_API_KEY  你的模型 Key（只放在 gateway 里，沙箱拿不到）
 #   MODEL_OVERRIDE    固定使用的模型
 #   EVENTS_TOKEN      随机字符串：openssl rand -hex 24
