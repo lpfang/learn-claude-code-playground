@@ -28,6 +28,27 @@ docker compose exec api python users.py add <用户名>   # 交互输入密码
 - 如果 Docker Hub 连不上，给 dockerd 配代理（`/etc/systemd/system/docker.service.d/http-proxy.conf`）。BuildKit 查询基础镜像元数据时不走这个代理，所以清理磁盘时不要删 `node:22-slim` 和 `python:3.12-slim` 这两个基础镜像，只用 `docker builder prune -af`。真删了，先用 `docker pull` 拉回来再构建。
 - 如果从本机上传很慢，就在服务器上构建，只同步源码，不要传镜像。
 
+## 磁盘保护（对外开放前建议做）
+
+沙箱能写的地方有三处，都要有上限，否则恶意程序可以写满服务器磁盘：
+
+- `/tmp` 和 home：沙箱里是限定大小的 tmpfs（64M / 32M），算在沙箱的内存限额里。
+- 终端输出：Docker 日志每个沙箱最多 5MB。
+- 工作区：api 每 5 秒检查一次，超过 `WORKSPACE_MAX_MB` 或 `WORKSPACE_MAX_FILES` 就停止沙箱。但轮询期间仍可能多写几百 MB，所以硬上限要靠给 `workspaces/` 单独挂一个固定大小的文件系统，这样写满了也只是这个文件系统满，碰不到系统盘：
+
+```sh
+cd /opt/lcc && docker compose stop api          # 确认没有运行中的沙箱
+fallocate -l 1536M workspaces.img && mkfs.ext4 -q -m 0 workspaces.img
+mkdir -p /mnt/ws && mount -o loop workspaces.img /mnt/ws
+cp -a workspaces/. /mnt/ws/ && rm -rf /mnt/ws/lost+found && umount /mnt/ws
+mv workspaces workspaces.old && mkdir workspaces
+echo "/opt/lcc/workspaces.img /opt/lcc/workspaces ext4 loop,nodev,nosuid,nofail 0 0" >> /etc/fstab
+systemctl daemon-reload && mount /opt/lcc/workspaces && rm -rf workspaces.old
+docker compose up -d
+```
+
+`nofail` 的作用：即使这个挂载失败，服务器也能正常开机。
+
 ## 更新
 
 ```sh
@@ -45,6 +66,7 @@ docker compose --profile sandbox build && docker compose up -d --no-build && doc
 | `MAX_RUNS_PER_USER` / `MAX_RUNS_TOTAL` | 2 / 6 | 每人、全平台同时运行的会话数 |
 | `IDLE_TIMEOUT` | 1800 | 没有浏览器连着、且空闲超过这个秒数的会话，会被删除容器；程序已经退出的会话也算 |
 | `RETAIN_DAYS` | 7 | 已关闭的会话，过了这么多天删除工作区、事件记录和会话记录；设为 0 表示一直保留 |
+| `WORKSPACE_MAX_MB` / `WORKSPACE_MAX_FILES` | 200 / 20000 | 每个会话工作区的大小和文件数上限，每 5 秒检查一次，超出就停止沙箱 |
 | `LOGIN_MAX_FAILS` / `LOGIN_LOCK_SECONDS` | 5 / 900 | 同一 IP 或同一用户名连续输错这么多次，就锁定这么多秒 |
 | `DAILY_TOKENS_PER_USER` / `DAILY_TOKENS_TOTAL` | 200 万 / 600 万 | 每人、全平台每天最多用的 tokens，北京时间 0 点重置，设为 0 表示不限。流式调用也计入 |
 | `MAX_OUTPUT_TOKENS` | 16384 | 单次调用的 `max_tokens` 上限。用量上限在每次调用前检查，单次调用最多超出这么多 |

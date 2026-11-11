@@ -56,6 +56,7 @@ export function Terminal({ sid, exitText, onReady, onExit }: Props) {
         if (typeof m.data === "string") {
           const msg = JSON.parse(m.data);
           if (msg.t === "exit") {
+            if (msg.reason) term.write(`\r\n\x1b[33m${msg.reason}\x1b[0m`);
             term.write(`\r\n\x1b[90m[${exitText(msg.code ?? null)}]\x1b[0m\r\n`);
             onExit();
           }

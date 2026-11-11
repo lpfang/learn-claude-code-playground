@@ -52,6 +52,11 @@ REAP_INTERVAL = int(os.environ.get("REAP_INTERVAL", "60"))
 # Closed sessions: delete workspace, event log and run record after this many
 # days (0 = keep forever).
 RETAIN_DAYS = float(os.environ.get("RETAIN_DAYS", "7"))
+# Per-session workspace limits, enforced by polling (the hard host-level cap is a
+# fixed-size filesystem under WORKSPACES_DIR, see deploy/DEPLOY.md).
+WORKSPACE_MAX_MB = int(os.environ.get("WORKSPACE_MAX_MB", "200"))
+WORKSPACE_MAX_FILES = int(os.environ.get("WORKSPACE_MAX_FILES", "20000"))
+QUOTA_INTERVAL = float(os.environ.get("QUOTA_INTERVAL", "5"))
 SANDBOX_MEM = os.environ.get("SANDBOX_MEM", "1g")
 SANDBOX_CPUS = float(os.environ.get("SANDBOX_CPUS", "1"))
 SANDBOX_PIDS = int(os.environ.get("SANDBOX_PIDS", "256"))
@@ -68,6 +73,7 @@ ph = PasswordHasher()
 _docker: docker.DockerClient | None = None
 _http: httpx.AsyncClient | None = None
 _ws_count: dict[str, int] = {}
+_stop_reason: dict[str, str] = {}     # sid -> why we killed it (shown in the terminal)
 
 
 # ------------------------------------------------------------------ db
@@ -323,7 +329,10 @@ def _start_container(sid: str, chapter: str) -> str:
             HOST_COURSE_DIR: {"bind": "/course", "mode": "ro"},
             f"{HOST_WORKSPACES_DIR}/{sid}": {"bind": "/workspace", "mode": "rw"},
         },
-        read_only=True, tmpfs={"/tmp": "", "/home/learner": ""},
+        read_only=True, tmpfs={"/tmp": "size=64m", "/home/learner": "size=32m"},
+        # terminal output goes to the json-file log; keep it from growing forever
+        log_config=docker.types.LogConfig(type="json-file",
+                                          config={"max-size": "5m", "max-file": "1"}),
         cap_drop=["ALL"], security_opt=["no-new-privileges:true"],
         pids_limit=SANDBOX_PIDS, mem_limit=SANDBOX_MEM, memswap_limit=SANDBOX_MEM,
         nano_cpus=int(SANDBOX_CPUS * 1_000_000_000),
@@ -401,6 +410,7 @@ async def _launch(sid: str, chapter: str, user: User, event: dict, failed_status
         await asyncio.to_thread(_remove_container, sid)
         _set_status(sid, failed_status)
         raise HTTPException(503, "沙箱启动失败，请稍后再试")
+    _stop_reason.pop(sid, None)
     _set_status(sid, "running", cid)
 
 
@@ -420,6 +430,9 @@ async def create_run(body: RunBody, user: User = Depends(current_user)):
 @app.post("/api/runs/{sid}/restart")
 async def restart_run(sid: str, user: User = Depends(current_user)):
     row = _run(sid, user)
+    total, n, over = await asyncio.to_thread(_workspace_usage, sid)
+    if over:
+        raise HTTPException(409, _quota_message(total, n))
     _claim_slot(user, sid=sid)
     await _launch(sid, row["chapter"], user, {"type": "run_restart"}, failed_status="stopped")
     return {"sid": sid, "status": "running"}
@@ -433,6 +446,7 @@ async def _close(sid: str) -> None:
     except httpx.HTTPError:
         pass
     _set_status(sid, "closed")
+    _stop_reason.pop(sid, None)
 
 
 @app.delete("/api/runs/{sid}")
@@ -476,7 +490,8 @@ async def tty(ws: WebSocket, sid: str):
         # died while nobody was attached (OOM, killed): attaching would just hang
         _mark_stopped(sid, container.id)
         code = (container.attrs.get("State") or {}).get("ExitCode")
-        await ws.send_text(json.dumps({"t": "exit", "code": code, "status": "stopped"}))
+        await ws.send_text(json.dumps({"t": "exit", "code": code, "status": "stopped",
+                                       "reason": _stop_reason.get(sid)}))
         await ws.close()
         return
 
@@ -521,7 +536,8 @@ async def tty(ws: WebSocket, sid: str):
             _mark_stopped(sid, container.id)
         except Exception:
             pass  # still running: we were merely detached
-        await ws.send_text(json.dumps({"t": "exit", "code": code, "status": "stopped"}))
+        await ws.send_text(json.dumps({"t": "exit", "code": code, "status": "stopped",
+                                       "reason": _stop_reason.get(sid)}))
 
     async def pump_in():
         while True:
@@ -662,6 +678,66 @@ async def run_file(sid: str, path: str, user: User = Depends(current_user)):
 
 
 # ------------------------------------------------------------------ lifecycle
+def _workspace_usage(sid: str) -> tuple[int, int, bool]:
+    """(bytes on disk, entries, over_limit) for a workspace; stops counting
+    once over a limit. Never follows symlinks."""
+    max_bytes, total, n = WORKSPACE_MAX_MB * 1024 * 1024, 0, 0
+    stack = [str(WORKSPACES_DIR / sid)]
+    while stack:
+        try:
+            it = os.scandir(stack.pop())
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                n += 1
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                total += st.st_blocks * 512
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(e.path)
+                if total > max_bytes or n > WORKSPACE_MAX_FILES:
+                    return total, n, True
+    return total, n, False
+
+
+def _quota_message(total: int, n: int) -> str:
+    return (f"工作区超出限制（{WORKSPACE_MAX_MB} MB / {WORKSPACE_MAX_FILES} 个文件），"
+            f"沙箱已停止。当前约 {total // 1048576} MB、{n} 个文件以上。请新建会话")
+
+
+async def _quota_watch():
+    """Stop sandboxes whose workspace outgrows the per-session limit."""
+    while True:
+        await asyncio.sleep(QUOTA_INTERVAL)
+        try:
+            with closing(db()) as c:
+                sids = [r["sid"] for r in c.execute(
+                    "SELECT sid FROM runs WHERE status='running'").fetchall()]
+            for sid in sids:
+                total, n, over = await asyncio.to_thread(_workspace_usage, sid)
+                if not over:
+                    continue
+                msg = _quota_message(total, n)
+                _stop_reason[sid] = msg
+                try:
+                    await asyncio.to_thread(
+                        lambda: _docker.containers.get(_container_name(sid)).kill())
+                except docker.errors.APIError:
+                    pass
+                _mark_stopped(sid)
+                try:
+                    await _gateway("POST", f"/events/{sid}",
+                                   json={"type": "quota_exceeded", "message": msg})
+                except httpx.HTTPError:
+                    pass
+                print("quota:", sid, msg, flush=True)
+        except Exception as exc:
+            print("quota:", repr(exc), flush=True)
+
+
 async def _purge_old() -> None:
     """Retention: drop closed sessions older than RETAIN_DAYS entirely (workspace,
     gateway event log, run row), and expired login tokens."""
@@ -734,6 +810,7 @@ async def startup():
         except docker.errors.NotFound:
             _set_status(r["sid"], "stopped")
     asyncio.create_task(_reaper())
+    asyncio.create_task(_quota_watch())
 
 
 @app.on_event("shutdown")
