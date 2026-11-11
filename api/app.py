@@ -592,6 +592,15 @@ async def tty(ws: WebSocket, sid: str):
         dcli.attach_socket, container.id,
         {"stdin": 1, "stdout": 1, "stderr": 1, "stream": 1, "logs": 1})
     raw = sock._sock
+    # Attach awaits Docker. Revalidate before registering and starting either pump.
+    if not _user_from_cookie(token):
+        _hard_close(raw)
+        try:
+            sock.close()
+        finally:
+            dcli.close()
+        await ws.close(code=4401)
+        return
     _tty_socks.setdefault(sid, set()).add(raw)
     loop = asyncio.get_running_loop()
     # Bounded: when the browser can't keep up, the reader thread blocks on put,
@@ -648,6 +657,9 @@ async def tty(ws: WebSocket, sid: str):
     async def pump_in():
         while True:
             msg = await ws.receive_text()
+            if revoked.is_set() or not _user_from_cookie(token):
+                revoked.set()
+                return
             m = json.loads(msg)
             if m.get("t") == "i":
                 await asyncio.to_thread(raw.sendall, m["d"].encode())
@@ -663,7 +675,7 @@ async def tty(ws: WebSocket, sid: str):
     try:
         done, _ = await asyncio.wait({out_task, in_task, login_task},
                                      return_when=asyncio.FIRST_COMPLETED)
-        if login_task in done:
+        if login_task in done or revoked.is_set():
             await ws.send_text(json.dumps({"t": "revoked",
                                            "reason": "已退出登录或登录已过期，终端已断开"}))
             await ws.close(code=4401)

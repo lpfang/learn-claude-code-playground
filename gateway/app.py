@@ -46,8 +46,9 @@ MAX_REQUEST_BYTES = int(os.environ.get("MAX_REQUEST_BYTES", str(1024 * 1024)))
 # register sessions with {"user": ...}.
 DAILY_TOKENS_PER_USER = int(os.environ.get("DAILY_TOKENS_PER_USER", "2000000"))
 DAILY_TOKENS_TOTAL = int(os.environ.get("DAILY_TOKENS_TOTAL", "6000000"))
-# Caps are checked before each call, so one call can overshoot by at most its
-# own size; clamp max_tokens to keep that bounded. 0 = don't clamp.
+# Verified provider bound for billable input (including cached input) for MODEL_OVERRIDE.
+UPSTREAM_MAX_INPUT_TOKENS = int(os.environ.get("UPSTREAM_MAX_INPUT_TOKENS", "0"))
+# Clamp the requested output limit. 0 = don't clamp.
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "16384"))
 # The only non-/messages endpoint sandboxes may reach with the platform key.
 PASSTHROUGH_ALLOW = {("POST", "messages/count_tokens")}
@@ -64,12 +65,8 @@ _client: httpx.AsyncClient | None = None
 _registered: set[str] = set()
 _owner: dict[str, str] = {}          # sid -> username (for the per-user cap)
 _tokens: dict[str, str] = {}         # sid -> per-session key the sandbox must present
-# Tokens reserved by calls in flight. A call is admitted only if used + reserved +
-# its own worst case fits under the caps; check and reserve run without an await
-# in between, so concurrent calls can't all slip under the same remaining budget.
-# Entries: id -> (deadline, user, tokens); released by id (idempotent) or
-# dropped once past the deadline (e.g. a stream the client never read).
-_inflight: dict[int, tuple[float, str | None, int]] = {}
+# Active reservations are prepaid in the usage ledger.
+_inflight: dict[int, tuple[str, str | None, int]] = {}
 _next_res = 0
 _usage: dict[str, Any] = {"day": "", "total": 0, "users": {}}
 _subscribers: dict[str, set[asyncio.Queue]] = {}
@@ -105,57 +102,49 @@ def _usage_today() -> dict[str, Any]:
 
 
 def _reserve(sid: str, n: int) -> tuple[int | None, str | None]:
-    """Admit a call that may use up to n tokens: (reservation id, None), or
-    (None, reason) when it doesn't fit under the caps. The billing user is
-    pinned here, so a session closed mid-call still bills the right person."""
+    """Persist the worst-case charge before forwarding, even across a restart."""
     global _next_res
-    now = time.time()
-    for k in [k for k, (deadline, _, _) in _inflight.items() if deadline < now]:
-        del _inflight[k]                     # leak guard only; see REQUEST_DEADLINE
     u, user = _usage_today(), _owner.get(sid)
-    held_total = sum(t for _, _, t in _inflight.values())
-    held_user = sum(t for _, who, t in _inflight.values() if who == user)
-    if DAILY_TOKENS_PER_USER and user and \
-            u["users"].get(user, 0) + held_user + n > DAILY_TOKENS_PER_USER:
-        return None, f"今天的用量已达上限（每人每天 {DAILY_TOKENS_PER_USER:,} tokens），明天再来"
-    if DAILY_TOKENS_TOTAL and u["total"] + held_total + n > DAILY_TOKENS_TOTAL:
-        return None, f"平台今天的总用量已达上限（{DAILY_TOKENS_TOTAL:,} tokens），明天再来"
+    if DAILY_TOKENS_PER_USER and user and u["users"].get(user, 0) + n > DAILY_TOKENS_PER_USER:
+        return None, "今天的用量已达上限，请明天再来"
+    if DAILY_TOKENS_TOTAL and u["total"] + n > DAILY_TOKENS_TOTAL:
+        return None, "平台今天的总用量已达上限，请明天再来"
+    if not n:
+        return None, None
+    _change_usage(u, user, n)
     _next_res += 1
-    # Every admitted call finishes (or is aborted) within REQUEST_DEADLINE, and
-    # its handler settles the reservation in a finally; the expiry is only a
-    # backstop and is set well past that, so it can't free a live call's budget.
-    _inflight[_next_res] = (now + REQUEST_DEADLINE + 600, user, n)
+    _inflight[_next_res] = (u["day"], user, n)
     return _next_res, None
 
 
-def _settle(res: int | None, tokens: int) -> None:
-    """Replace a reservation with what was actually used (idempotent)."""
-    if res is None:
-        return
-    entry = _inflight.pop(res, None)
-    if entry is None or tokens <= 0:
-        return
-    _, user, _ = entry
-    u = _usage_today()
-    u["total"] += tokens
+def _change_usage(u: dict[str, Any], user: str | None, delta: int) -> None:
+    users = dict(u["users"])
     if user:
-        u["users"][user] = u["users"].get(user, 0) + tokens
-    _write_json(DATA_DIR / "usage.json", u)
+        users[user] = users.get(user, 0) + delta
+    updated = {**u, "total": u["total"] + delta, "users": users}
+    _write_json(DATA_DIR / "usage.json", updated)
+    u.update(updated)
 
 
-def _usage_tokens(usage: Any) -> int:
-    if not isinstance(usage, dict):
-        return 0
-    return sum(v for k, v in usage.items() if k.endswith("_tokens") and isinstance(v, int))
+def _settle(res: int | None, tokens: int) -> None:
+    """Refund unused capacity on the admission day, at most once."""
+    entry = _inflight.pop(res, None) if res is not None else None
+    if entry is None:
+        return
+    day, user, reserved = entry
+    u = _usage_today()
+    if u["day"] == day and tokens != reserved:
+        _change_usage(u, user, tokens - reserved)
 
 
-def _budget(raw_len: int, body: dict[str, Any]) -> int:
-    """Upper bound for one text-only call: byte-level tokenizers emit at most one
-    token per input byte (real text averages 3-4 bytes per token), plus a little
-    chat-template overhead per message, plus the clamped max_tokens."""
-    msgs = body.get("messages")
-    overhead = 64 + 16 * (len(msgs) if isinstance(msgs, list) else 0)
-    return raw_len + overhead + int(body.get("max_tokens") or 0)
+def _usage_tokens(usage: Any) -> int | None:
+    """Validate exactly the counters used for settlement."""
+    if not isinstance(usage, dict) or not {"input_tokens", "output_tokens"} <= usage.keys():
+        return None
+    counters = [v for k, v in usage.items() if k.endswith("_tokens")]
+    if any(type(v) is not int or v < 0 for v in counters):
+        return None
+    return sum(counters)
 
 
 MEDIA_TYPES = {"image", "document", "image_url", "input_audio", "file", "video"}
@@ -301,12 +290,6 @@ async def _read_body(request: Request) -> bytes:
     return bytes(buf)
 
 
-def _valid_usage(usage: Any) -> bool:
-    """A usage object we can bill from: integer input and output counts."""
-    return isinstance(usage, dict) and all(
-        isinstance(usage.get(k), int) and usage[k] >= 0 for k in ("input_tokens", "output_tokens"))
-
-
 def _err(status: int, etype: str, msg: str) -> JSONResponse:
     return JSONResponse({"type": "error", "error": {"type": etype, "message": f"gateway: {msg}"}},
                         status_code=status)
@@ -335,16 +318,23 @@ async def proxy_messages(sid: str, request: Request):
         return _err(400, "invalid_request_error", "streaming is not supported on this platform")
     if _has_media(body.get("messages")) or _has_media(body.get("system")):
         return _err(400, "invalid_request_error", "only text content is supported on this platform")
-    if MAX_OUTPUT_TOKENS:
-        mt = body.get("max_tokens")
-        body["max_tokens"] = min(mt, MAX_OUTPUT_TOKENS) if isinstance(mt, int) and mt > 0 \
-            else MAX_OUTPUT_TOKENS
+    # Body reads await the client; recheck the session before admitting the call.
+    _check_sid(sid, request)
+    limited = DAILY_TOKENS_PER_USER or DAILY_TOKENS_TOTAL
+    if limited and (not MODEL_OVERRIDE or UPSTREAM_MAX_INPUT_TOKENS <= 0):
+        return _err(503, "api_error", "token caps require a fixed model and verified upstream input limit")
+    mt = body.get("max_tokens")
+    if type(mt) is not int or mt <= 0:
+        if not MAX_OUTPUT_TOKENS:
+            return _err(400, "invalid_request_error", "max_tokens must be a positive integer")
+        mt = MAX_OUTPUT_TOKENS
+    body["max_tokens"] = min(mt, MAX_OUTPUT_TOKENS) if MAX_OUTPUT_TOKENS else mt
     requested_model = body.get("model")
     if MODEL_OVERRIDE:
         body["model"] = MODEL_OVERRIDE
 
     out = json.dumps(body, ensure_ascii=False).encode()
-    budget = _budget(len(out), body)
+    budget = UPSTREAM_MAX_INPUT_TOKENS + body["max_tokens"]
     base_event = {
         "type": "llm_call", "ts": time.time(), "sid": sid,
         "requested_model": requested_model, "model": body.get("model"),
@@ -383,18 +373,13 @@ async def proxy_messages(sid: str, request: Request):
         except ValueError:
             payload = {"raw": upstream.text[:4000]}
         usage = payload.get("usage") if isinstance(payload, dict) else None
-        if upstream.status_code < 400 and _valid_usage(usage):
-            charged = _usage_tokens(usage)
+        measured = _usage_tokens(usage)
+        if measured is not None:
+            charged = measured
             if charged > budget:
                 print(f"budget: {sid} used {charged} > reserved {budget}", flush=True)
-        elif upstream.status_code >= 400 and upstream.status_code != 500:
-            # provider rejected the call: bill what it reports (usually nothing)
-            charged = _usage_tokens(usage) if _valid_usage(usage) else 0
-        else:
-            # a reply without usable usage data (or a 500): we can't know what
-            # was billed, so the full reservation stays charged
-            print(f"budget: {sid} status {upstream.status_code} without usable usage; "
-                  f"charged {budget}", flush=True)
+        elif 400 <= upstream.status_code < 500 and usage is None:
+            charged = 0
         await _emit(sid, {**base_event, "status": upstream.status_code, "latency_ms": latency,
                           "response": payload if upstream.status_code < 400 else None,
                           "error": payload if upstream.status_code >= 400 else None,
@@ -417,8 +402,7 @@ async def proxy_other(sid: str, path: str, request: Request):
         raw = await _read_body(request)
     except _TooLarge:
         return _err(413, "request_too_large", f"request body over {MAX_REQUEST_BYTES} bytes")
-    res, capped = _reserve(sid, 0)     # count_tokens is free; just honor the caps
-    _settle(res, 0)
+    _, capped = _reserve(sid, 0)     # count_tokens is free; just honor the caps
     if capped:
         return _cap_response(capped)
     try:
