@@ -372,6 +372,20 @@ async def unregister_session(sid: str, request: Request):
     return {"unregistered": sid}
 
 
+@app.delete("/admin/sessions/{sid}/events")
+async def delete_session_events(sid: str, request: Request):
+    """Retention: the api deletes a closed session's event log."""
+    _check_token(request)
+    if not SID_RE.match(sid):
+        raise HTTPException(400, "bad session id")
+    if sid in _registered:
+        raise HTTPException(409, "session still registered")
+    async with _lock:
+        _session_file(sid).unlink(missing_ok=True)
+        _seq.pop(sid, None)
+    return {"deleted": sid}
+
+
 @app.post("/events/{sid}")
 async def post_event(sid: str, request: Request):
     """Lets the api service add non-LLM events (session start/stop, fs changes)."""

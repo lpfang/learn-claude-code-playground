@@ -44,6 +44,7 @@ docker compose --profile sandbox build && docker compose up -d --no-build && doc
 | `SANDBOX_MEM` / `SANDBOX_CPUS` | 1g / 1 | 每个沙箱的内存和 CPU（小机器可以设成 512m / 0.5） |
 | `MAX_RUNS_PER_USER` / `MAX_RUNS_TOTAL` | 2 / 6 | 每人、全平台同时运行的会话数 |
 | `IDLE_TIMEOUT` | 1800 | 没有浏览器连着、且空闲超过这个秒数的会话，会被删除容器；程序已经退出的会话也算 |
+| `RETAIN_DAYS` | 7 | 已关闭的会话，过了这么多天删除工作区、事件记录和会话记录；设为 0 表示一直保留 |
 | `LOGIN_MAX_FAILS` / `LOGIN_LOCK_SECONDS` | 5 / 900 | 同一 IP 或同一用户名连续输错这么多次，就锁定这么多秒 |
 | `DAILY_TOKENS_PER_USER` / `DAILY_TOKENS_TOTAL` | 200 万 / 600 万 | 每人、全平台每天最多用的 tokens，北京时间 0 点重置，设为 0 表示不限。流式调用也计入 |
 | `MAX_OUTPUT_TOKENS` | 16384 | 单次调用的 `max_tokens` 上限。用量上限在每次调用前检查，单次调用最多超出这么多 |
@@ -67,7 +68,7 @@ docker compose exec api python users.py list | add <名> | passwd <名> | del <�
   - `data/gateway/usage.json`：当天用量
   - `workspaces/<sid>/`：各会话的工作区
 
-  这些都不会自动清理。
+  已关闭的会话按 `RETAIN_DAYS` 自动清理；运行中的会话不会被清理，过期的登录也会被清掉。
 
 ## HTTPS
 

@@ -13,7 +13,9 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
+import stat
 import threading
 import time
 from contextlib import closing
@@ -47,6 +49,9 @@ MAX_RUNS_PER_USER = int(os.environ.get("MAX_RUNS_PER_USER", "2"))
 MAX_RUNS_TOTAL = int(os.environ.get("MAX_RUNS_TOTAL", "6"))
 IDLE_TIMEOUT = int(os.environ.get("IDLE_TIMEOUT", "1800"))
 REAP_INTERVAL = int(os.environ.get("REAP_INTERVAL", "60"))
+# Closed sessions: delete workspace, event log and run record after this many
+# days (0 = keep forever).
+RETAIN_DAYS = float(os.environ.get("RETAIN_DAYS", "7"))
 SANDBOX_MEM = os.environ.get("SANDBOX_MEM", "1g")
 SANDBOX_CPUS = float(os.environ.get("SANDBOX_CPUS", "1"))
 SANDBOX_PIDS = int(os.environ.get("SANDBOX_PIDS", "256"))
@@ -615,18 +620,41 @@ async def run_files(sid: str, user: User = Depends(current_user)):
     return {"entries": entries, "truncated": len(entries) >= MAX_ENTRIES}
 
 
+def _read_workspace_file(root: Path, rel: str) -> tuple[int, bytes]:
+    """Open root/rel without ever following a symlink, one component at a time
+    relative to the parent's fd. The sandbox writes this tree concurrently, so
+    a check-then-open (realpath, then open) could be raced by swapping in a
+    symlink to e.g. the api's own database; with O_NOFOLLOW at every step there
+    is no window. O_NONBLOCK keeps a planted FIFO from hanging the thread."""
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise HTTPException(400, "bad path")
+    flags_dir = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(root, flags_dir)
+    try:
+        for part in parts[:-1]:
+            nfd = os.open(part, flags_dir, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        ffd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                      dir_fd=fd)
+    except OSError:
+        raise HTTPException(404)   # missing, a symlink (ELOOP), or not a directory
+    finally:
+        os.close(fd)
+    try:
+        st = os.fstat(ffd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HTTPException(404)
+        return st.st_size, os.read(ffd, MAX_FILE)
+    finally:
+        os.close(ffd)
+
+
 @app.get("/api/runs/{sid}/file")
 async def run_file(sid: str, path: str, user: User = Depends(current_user)):
     _run(sid, user)
-    root = _ws_root(sid)
-    target = Path(os.path.realpath(root / path))   # follows links, then must stay inside
-    if root != target and root not in target.parents:
-        raise HTTPException(403, "outside workspace")
-    if not target.is_file():
-        raise HTTPException(404)
-    size = target.stat().st_size
-    with target.open("rb") as fh:
-        data = fh.read(MAX_FILE)
+    size, data = await asyncio.to_thread(_read_workspace_file, _ws_root(sid), path)
     if b"\0" in data[:8192]:
         return {"path": path, "size": size, "binary": True, "content": None}
     return {"path": path, "size": size, "binary": False, "truncated": size > MAX_FILE,
@@ -634,12 +662,49 @@ async def run_file(sid: str, path: str, user: User = Depends(current_user)):
 
 
 # ------------------------------------------------------------------ lifecycle
+async def _purge_old() -> None:
+    """Retention: drop closed sessions older than RETAIN_DAYS entirely (workspace,
+    gateway event log, run row), and expired login tokens."""
+    now = time.time()
+    with closing(db()) as c, c:
+        c.execute("DELETE FROM logins WHERE expires<?", (now,))
+    if RETAIN_DAYS <= 0:
+        return
+    with closing(db()) as c:
+        rows = c.execute("SELECT sid FROM runs WHERE status='closed' AND last_active<?",
+                         (now - RETAIN_DAYS * 86400,)).fetchall()
+    for r in rows:
+        sid = r["sid"]
+        if not SID_RE.match(sid):
+            continue
+        # rmtree uses the fd-based, symlink-safe variant on Linux
+        await asyncio.to_thread(shutil.rmtree, WORKSPACES_DIR / sid, True)
+        try:
+            await _gateway("DELETE", f"/admin/sessions/{sid}/events")
+        except httpx.HTTPError as exc:
+            print("purge:", sid, repr(exc), flush=True)
+            continue                         # retry next round
+        with closing(db()) as c, c:
+            c.execute("DELETE FROM runs WHERE sid=? AND status='closed'", (sid,))
+    if rows:
+        print(f"purge: removed {len(rows)} closed session(s) older than {RETAIN_DAYS:g} days",
+              flush=True)
+
+
 async def _reaper():
     """Close sessions nobody is watching once they've been idle IDLE_TIMEOUT.
     Covers both live sandboxes and ones whose program already exited
-    ('stopped'), whose containers would otherwise linger until a manual close."""
+    ('stopped'), whose containers would otherwise linger until a manual close.
+    About once an hour also applies the retention policy."""
+    last_purge = 0.0
     while True:
         await asyncio.sleep(REAP_INTERVAL)
+        if time.time() - last_purge > 3600:
+            last_purge = time.time()
+            try:
+                await _purge_old()
+            except Exception as exc:
+                print("purge:", repr(exc), flush=True)
         try:
             with closing(db()) as c:
                 rows = c.execute("SELECT sid, last_active FROM runs "
