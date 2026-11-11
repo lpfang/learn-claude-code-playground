@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the teaching site = upstream web (unmodified copy) + our overlay + one patch.
+# Build the teaching site = upstream web (unmodified copy) + our overlay + small patches (run tab, GitHub links).
 #   site/build.sh [OUT_DIR]        default OUT_DIR: site/dist
 # Needs: node/npm. Leaves upstream/ untouched; works in a scratch copy.
 set -eu
