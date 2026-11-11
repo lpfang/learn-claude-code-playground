@@ -68,7 +68,7 @@ docker compose --profile sandbox build && docker compose up -d --no-build && doc
 | `RETAIN_DAYS` | 7 | 已关闭的会话，过了这么多天删除工作区、事件记录和会话记录；设为 0 表示一直保留 |
 | `WORKSPACE_MAX_MB` / `WORKSPACE_MAX_FILES` | 200 / 20000 | 每个会话工作区的大小和文件数上限，每 5 秒检查一次，超出就停止沙箱 |
 | `LOGIN_MAX_FAILS` / `LOGIN_LOCK_SECONDS` | 5 / 900 | 同一 IP 或同一用户名连续输错这么多次，就锁定这么多秒 |
-| `DAILY_TOKENS_PER_USER` / `DAILY_TOKENS_TOTAL` | 200 万 / 600 万 | 每人、全平台每天最多用的 tokens，北京时间 0 点重置，设为 0 表示不限。流式调用也计入 |
+| `DAILY_TOKENS_PER_USER` / `DAILY_TOKENS_TOTAL` | 200 万 / 600 万 | 每人、全平台每天最多用的 tokens，北京时间 0 点重置，设为 0 表示不限。每次调用前按「最大输出 + 输入估算」预占额度，并发请求也超不过上限；流式调用也计入 |
 | `MAX_OUTPUT_TOKENS` | 16384 | 单次调用的 `max_tokens` 上限。用量上限在每次调用前检查，单次调用最多超出这么多 |
 | `COOKIE_SECURE` | 0 | 用 HTTPS 访问时设为 1 |
 

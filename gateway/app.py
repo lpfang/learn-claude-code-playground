@@ -14,6 +14,7 @@ Two surfaces on one port:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -57,6 +58,14 @@ app = FastAPI(title="lcc-gateway", docs_url=None, redoc_url=None)
 _client: httpx.AsyncClient | None = None
 _registered: set[str] = set()
 _owner: dict[str, str] = {}          # sid -> username (for the per-user cap)
+_tokens: dict[str, str] = {}         # sid -> per-session key the sandbox must present
+# Tokens reserved by calls in flight. A call is admitted only if used + reserved +
+# its own worst case fits under the caps; check and reserve run without an await
+# in between, so concurrent calls can't all slip under the same remaining budget.
+# Entries: id -> (deadline, user, tokens); released by id (idempotent) or
+# dropped once past the deadline (e.g. a stream the client never read).
+_inflight: dict[int, tuple[float, str | None, int]] = {}
+_next_res = 0
 _usage: dict[str, Any] = {"day": "", "total": 0, "users": {}}
 _subscribers: dict[str, set[asyncio.Queue]] = {}
 _seq: dict[str, int] = {}
@@ -75,7 +84,8 @@ def _write_json(path: Path, obj: Any) -> None:
 
 
 def _save_registry() -> None:
-    _write_json(_registry_file(), {"sessions": sorted(_registered), "owners": _owner})
+    _write_json(_registry_file(), {"sessions": sorted(_registered), "owners": _owner,
+                                   "tokens": _tokens})
 
 
 # ---------------------------------------------------------------- daily caps
@@ -89,14 +99,36 @@ def _usage_today() -> dict[str, Any]:
     return _usage
 
 
-def _over_cap(sid: str) -> str | None:
-    u = _usage_today()
-    user = _owner.get(sid)
-    if DAILY_TOKENS_PER_USER and user and u["users"].get(user, 0) >= DAILY_TOKENS_PER_USER:
-        return f"今天的用量已达上限（每人每天 {DAILY_TOKENS_PER_USER:,} tokens），明天再来"
-    if DAILY_TOKENS_TOTAL and u["total"] >= DAILY_TOKENS_TOTAL:
-        return f"平台今天的总用量已达上限（{DAILY_TOKENS_TOTAL:,} tokens），明天再来"
-    return None
+def _reserve(sid: str, n: int) -> tuple[int | None, str | None]:
+    """Admit a call that may use up to n tokens: (reservation id, None), or
+    (None, reason) when it doesn't fit under the caps."""
+    global _next_res
+    now = time.time()
+    for k in [k for k, (deadline, _, _) in _inflight.items() if deadline < now]:
+        del _inflight[k]
+    u, user = _usage_today(), _owner.get(sid)
+    held_total = sum(t for _, _, t in _inflight.values())
+    held_user = sum(t for _, who, t in _inflight.values() if who == user)
+    if DAILY_TOKENS_PER_USER and user and \
+            u["users"].get(user, 0) + held_user + n > DAILY_TOKENS_PER_USER:
+        return None, f"今天的用量已达上限（每人每天 {DAILY_TOKENS_PER_USER:,} tokens），明天再来"
+    if DAILY_TOKENS_TOTAL and u["total"] + held_total + n > DAILY_TOKENS_TOTAL:
+        return None, f"平台今天的总用量已达上限（{DAILY_TOKENS_TOTAL:,} tokens），明天再来"
+    _next_res += 1
+    _inflight[_next_res] = (now + UPSTREAM_TIMEOUT + 120, user, n)
+    return _next_res, None
+
+
+def _release(res: int | None) -> None:
+    if res is not None:
+        _inflight.pop(res, None)
+
+
+def _estimate(body: dict[str, Any]) -> int:
+    """Worst case for one call: max output + a conservative input estimate
+    (~2 bytes per token; real tokenizers average 3-4 bytes per token)."""
+    raw = len(json.dumps(body, ensure_ascii=False).encode())
+    return int(body.get("max_tokens") or 0) + raw // 2
 
 
 def _add_usage(sid: str, usage: Any) -> None:
@@ -141,10 +173,18 @@ def _session_file(sid: str) -> Path:
     return DATA_DIR / "sessions" / f"{sid}.jsonl"
 
 
-def _check_sid(sid: str) -> None:
+def _check_sid(sid: str, request: Request) -> None:
+    """The sid in the URL selects the session; the per-session key (sent by the
+    SDK as x-api-key / Bearer) proves the caller is that session's sandbox."""
     if not SID_RE.match(sid):
         raise HTTPException(400, "bad session id")
-    if not ALLOW_ANY_SESSION and sid not in _registered:
+    if ALLOW_ANY_SESSION:
+        return
+    expected = _tokens.get(sid)
+    given = request.headers.get("x-api-key") or \
+        request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    if sid not in _registered or not expected or \
+            not hmac.compare_digest(given.encode(), expected.encode()):
         raise HTTPException(403, "unknown session")
 
 
@@ -202,6 +242,7 @@ async def _startup() -> None:
             reg = {"sessions": reg, "owners": {}}
         _registered.update(reg.get("sessions", []))
         _owner.update(reg.get("owners", {}))
+        _tokens.update(reg.get("tokens", {}))
     usage_file = DATA_DIR / "usage.json"
     if usage_file.exists():
         _usage.update(json.loads(usage_file.read_text()))
@@ -222,13 +263,19 @@ async def healthz() -> dict:
 # ---------------------------------------------------------------- proxy
 @app.post("/s/{sid}/v1/messages")
 async def proxy_messages(sid: str, request: Request):
-    _check_sid(sid)
+    _check_sid(sid, request)
     try:
         body = await request.json()
     except json.JSONDecodeError:
         raise HTTPException(400, "body must be JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "body must be a JSON object")
+    if MAX_OUTPUT_TOKENS:
+        mt = body.get("max_tokens")
+        body["max_tokens"] = min(mt, MAX_OUTPUT_TOKENS) if isinstance(mt, int) and mt > 0 \
+            else MAX_OUTPUT_TOKENS
 
-    capped = _over_cap(sid)
+    reserved, capped = _reserve(sid, _estimate(body))
     if capped:
         await _emit(sid, {"type": "llm_call", "ts": time.time(), "sid": sid, "status": 429,
                           "requested_model": body.get("model"),
@@ -239,13 +286,20 @@ async def proxy_messages(sid: str, request: Request):
                                       "max_tokens": body.get("max_tokens")}})
         return _cap_response(capped)
 
+    try:
+        return await _forward_messages(sid, request, body, reserved)
+    except BaseException:
+        _release(reserved)
+        raise
+
+
+async def _forward_messages(sid: str, request: Request, body: dict[str, Any],
+                            reserved: int | None):
+    """Forward one admitted call. Owns the reservation once it returns a
+    response: streams release it when the stream ends."""
     requested_model = body.get("model")
     if MODEL_OVERRIDE:
         body["model"] = MODEL_OVERRIDE
-    if MAX_OUTPUT_TOKENS:
-        mt = body.get("max_tokens")
-        body["max_tokens"] = min(mt, MAX_OUTPUT_TOKENS) if isinstance(mt, int) and mt > 0 \
-            else MAX_OUTPUT_TOKENS
 
     url = f"{UPSTREAM_BASE_URL}/v1/messages"
     headers = _upstream_headers(request)
@@ -272,6 +326,7 @@ async def proxy_messages(sid: str, request: Request):
         try:
             upstream = await _client.send(req, stream=True)
         except httpx.HTTPError as exc:
+            _release(reserved)
             return JSONResponse({"type": "error", "error": {"type": "api_error",
                                  "message": f"gateway: upstream unreachable: {exc!r}"}},
                                 status_code=502)
@@ -289,6 +344,7 @@ async def proxy_messages(sid: str, request: Request):
             finally:
                 await upstream.aclose()
                 _stream_usage(buf, usage)
+                _release(reserved)
                 _add_usage(sid, usage)
                 await _emit(sid, {**base_event, "status": upstream.status_code,
                                   "streamed": True, "usage": usage or None,
@@ -300,6 +356,7 @@ async def proxy_messages(sid: str, request: Request):
     try:
         upstream = await _client.post(url, headers=headers, json=body)
     except httpx.HTTPError as exc:
+        _release(reserved)
         await _emit(sid, {**base_event, "status": 502, "error": repr(exc),
                           "latency_ms": int((time.time() - started) * 1000)})
         return JSONResponse({"type": "error", "error": {"type": "api_error",
@@ -319,6 +376,7 @@ async def proxy_messages(sid: str, request: Request):
         "error": payload if upstream.status_code >= 400 else None,
         "usage": payload.get("usage") if isinstance(payload, dict) else None,
     })
+    _release(reserved)
     if isinstance(payload, dict):
         _add_usage(sid, payload.get("usage"))
     return Response(content=upstream.content, status_code=upstream.status_code,
@@ -330,12 +388,13 @@ async def proxy_other(sid: str, path: str, request: Request):
     """Pass-through for the few other endpoints lesson code may need. Anything
     else (files, batches, admin APIs...) is refused so the platform key can't
     be used beyond what the course requires."""
-    _check_sid(sid)
+    _check_sid(sid, request)
     if (request.method, path.strip("/")) not in PASSTHROUGH_ALLOW:
         return JSONResponse({"type": "error", "error": {"type": "not_found_error",
                              "message": f"gateway: /v1/{path} is not available here"}},
                             status_code=404)
-    capped = _over_cap(sid)
+    res, capped = _reserve(sid, 0)     # count_tokens is free; just honor the caps
+    _release(res)
     if capped:
         return _cap_response(capped)
     url = f"{UPSTREAM_BASE_URL}/v1/{path}"
@@ -354,11 +413,15 @@ async def register_session(sid: str, request: Request):
         raise HTTPException(400, "bad session id")
     _registered.add(sid)
     try:
-        user = (await request.json()).get("user")
-    except (json.JSONDecodeError, AttributeError):
-        user = None
+        reg = await request.json()
+    except json.JSONDecodeError:
+        reg = {}
+    reg = reg if isinstance(reg, dict) else {}
+    user, token = reg.get("user"), reg.get("token")
     if isinstance(user, str) and user:
         _owner[sid] = user
+    if isinstance(token, str) and len(token) >= 16:
+        _tokens[sid] = token
     _save_registry()
     return {"registered": sid}
 
@@ -368,6 +431,7 @@ async def unregister_session(sid: str, request: Request):
     _check_token(request)
     _registered.discard(sid)
     _owner.pop(sid, None)
+    _tokens.pop(sid, None)
     _save_registry()
     return {"unregistered": sid}
 

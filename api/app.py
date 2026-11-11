@@ -74,6 +74,14 @@ _docker: docker.DockerClient | None = None
 _http: httpx.AsyncClient | None = None
 _ws_count: dict[str, int] = {}
 _stop_reason: dict[str, str] = {}     # sid -> why we killed it (shown in the terminal)
+# One lifecycle operation per session at a time (launch, close, quota stop), so a
+# close can't land in the middle of a restart and be overwritten by it.
+_sid_locks: dict[str, asyncio.Lock] = {}
+STARTING_TIMEOUT = 300                 # a 'starting' run older than this is stuck
+
+
+def _lock_for(sid: str) -> asyncio.Lock:
+    return _sid_locks.setdefault(sid, asyncio.Lock())
 
 
 # ------------------------------------------------------------------ db
@@ -313,14 +321,15 @@ def _remove_container(sid: str) -> None:
         pass
 
 
-def _start_container(sid: str, chapter: str) -> str:
+def _start_container(sid: str, chapter: str, token: str) -> str:
     _remove_container(sid)
     c = _docker.containers.run(
         SANDBOX_IMAGE, command=[chapter], name=_container_name(sid), detach=True,
         tty=True, stdin_open=True, network=SANDBOX_NETWORK, working_dir="/workspace",
         environment={
             "ANTHROPIC_BASE_URL": f"{GATEWAY_URL}/s/{sid}",
-            "ANTHROPIC_API_KEY": "sandbox",
+            # per-session key: the gateway only serves this sid to this sandbox
+            "ANTHROPIC_API_KEY": token,
             "MODEL_ID": "sandbox-model",
             "TERM": "xterm-256color",
             "LANG": "C.UTF-8",
@@ -401,17 +410,34 @@ def _claim_slot(user: User, sid: str | None = None, chapter: str | None = None) 
 
 
 async def _launch(sid: str, chapter: str, user: User, event: dict, failed_status: str) -> None:
-    """Register with the gateway and start the container; release the slot on failure."""
-    try:
-        await _gateway("POST", f"/admin/sessions/{sid}", json={"user": user.username})
-        await _gateway("POST", f"/events/{sid}", json=event)
-        cid = await asyncio.to_thread(_start_container, sid, chapter)
-    except Exception:
-        await asyncio.to_thread(_remove_container, sid)
-        _set_status(sid, failed_status)
-        raise HTTPException(503, "沙箱启动失败，请稍后再试")
-    _stop_reason.pop(sid, None)
-    _set_status(sid, "running", cid)
+    """Register with the gateway and start the container (the run is already
+    'starting'). On failure the slot is released first, then cleanup is
+    best-effort, so a Docker error during cleanup can't pin the slot."""
+    async with _lock_for(sid):
+        with closing(db()) as c:
+            st = c.execute("SELECT status FROM runs WHERE sid=?", (sid,)).fetchone()
+        if not st or st["status"] != "starting":          # closed while we waited
+            raise HTTPException(409, "会话已关闭")
+        token = secrets.token_urlsafe(24)
+        try:
+            await _gateway("POST", f"/admin/sessions/{sid}",
+                           json={"user": user.username, "token": token})
+            await _gateway("POST", f"/events/{sid}", json=event)
+            cid = await asyncio.to_thread(_start_container, sid, chapter, token)
+        except Exception as exc:
+            print("launch:", sid, repr(exc), flush=True)
+            with closing(db()) as c, c:
+                c.execute("UPDATE runs SET status=? WHERE sid=? AND status='starting'",
+                          (failed_status, sid))
+            try:
+                await asyncio.to_thread(_remove_container, sid)
+            except Exception as exc2:
+                print("launch cleanup:", sid, repr(exc2), flush=True)
+            raise HTTPException(503, "沙箱启动失败，请稍后再试")
+        _stop_reason.pop(sid, None)
+        with closing(db()) as c, c:
+            c.execute("UPDATE runs SET status='running', container_id=? "
+                      "WHERE sid=? AND status='starting'", (cid, sid))
 
 
 @app.post("/api/runs")
@@ -439,20 +465,28 @@ async def restart_run(sid: str, user: User = Depends(current_user)):
 
 
 async def _close(sid: str) -> None:
-    await asyncio.to_thread(_remove_container, sid)
-    try:
-        await _gateway("DELETE", f"/admin/sessions/{sid}")
-        await _gateway("POST", f"/events/{sid}", json={"type": "run_end"})
-    except httpx.HTTPError:
-        pass
-    _set_status(sid, "closed")
-    _stop_reason.pop(sid, None)
+    """Remove the container, then mark closed. Waits for an in-flight launch of
+    the same session; if Docker can't remove the container the run is left as
+    it was (and the error raised) so the reaper or the user can retry."""
+    async with _lock_for(sid):
+        await asyncio.to_thread(_remove_container, sid)
+        _set_status(sid, "closed")
+        _stop_reason.pop(sid, None)
+        try:
+            await _gateway("DELETE", f"/admin/sessions/{sid}")
+            await _gateway("POST", f"/events/{sid}", json={"type": "run_end"})
+        except httpx.HTTPError:
+            pass
 
 
 @app.delete("/api/runs/{sid}")
 async def delete_run(sid: str, user: User = Depends(current_user)):
     _run(sid, user)
-    await _close(sid)
+    try:
+        await _close(sid)
+    except docker.errors.APIError as exc:
+        print("close:", sid, repr(exc), flush=True)
+        raise HTTPException(503, "关闭失败，请稍后重试")
     return {"sid": sid, "status": "closed"}
 
 
@@ -721,13 +755,19 @@ async def _quota_watch():
                 if not over:
                     continue
                 msg = _quota_message(total, n)
-                _stop_reason[sid] = msg
-                try:
-                    await asyncio.to_thread(
-                        lambda: _docker.containers.get(_container_name(sid)).kill())
-                except docker.errors.APIError:
-                    pass
-                _mark_stopped(sid)
+                async with _lock_for(sid):
+                    with closing(db()) as c:
+                        row = c.execute("SELECT status, container_id FROM runs WHERE sid=?",
+                                        (sid,)).fetchone()
+                    if not row or row["status"] != "running":
+                        continue                     # closed/restarted meanwhile
+                    _stop_reason[sid] = msg
+                    try:
+                        await asyncio.to_thread(
+                            lambda: _docker.containers.get(_container_name(sid)).kill())
+                    except docker.errors.APIError:
+                        pass
+                    _mark_stopped(sid, row["container_id"])
                 try:
                     await _gateway("POST", f"/events/{sid}",
                                    json={"type": "quota_exceeded", "message": msg})
@@ -736,6 +776,17 @@ async def _quota_watch():
                 print("quota:", sid, msg, flush=True)
         except Exception as exc:
             print("quota:", repr(exc), flush=True)
+
+
+def _remove_workspace(sid: str) -> bool:
+    path = WORKSPACES_DIR / sid
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print("purge:", sid, repr(exc), flush=True)
+    return not os.path.lexists(path)
 
 
 async def _purge_old() -> None:
@@ -753,8 +804,11 @@ async def _purge_old() -> None:
         sid = r["sid"]
         if not SID_RE.match(sid):
             continue
-        # rmtree uses the fd-based, symlink-safe variant on Linux
-        await asyncio.to_thread(shutil.rmtree, WORKSPACES_DIR / sid, True)
+        # rmtree uses the fd-based, symlink-safe variant on Linux. Keep the record
+        # (and retry next round) unless the workspace is really gone.
+        if not await asyncio.to_thread(_remove_workspace, sid):
+            print("purge: could not remove workspace of", sid, flush=True)
+            continue
         try:
             await _gateway("DELETE", f"/admin/sessions/{sid}/events")
         except httpx.HTTPError as exc:
@@ -762,6 +816,7 @@ async def _purge_old() -> None:
             continue                         # retry next round
         with closing(db()) as c, c:
             c.execute("DELETE FROM runs WHERE sid=? AND status='closed'", (sid,))
+        _sid_locks.pop(sid, None)
     if rows:
         print(f"purge: removed {len(rows)} closed session(s) older than {RETAIN_DAYS:g} days",
               flush=True)
@@ -783,13 +838,27 @@ async def _reaper():
                 print("purge:", repr(exc), flush=True)
         try:
             with closing(db()) as c:
-                rows = c.execute("SELECT sid, last_active FROM runs "
-                                 "WHERE status IN ('running', 'stopped')").fetchall()
-            for r in rows:
-                if _ws_count.get(r["sid"], 0) == 0 and time.time() - r["last_active"] > IDLE_TIMEOUT:
-                    await _close(r["sid"])
-        except Exception as exc:  # keep reaping
+                rows = c.execute("SELECT sid, status, last_active FROM runs "
+                                 "WHERE status IN ('starting', 'running', 'stopped')").fetchall()
+        except Exception as exc:
             print("reaper:", repr(exc), flush=True)
+            continue
+        now = time.time()
+        for r in rows:
+            sid = r["sid"]
+            try:
+                if r["status"] == "starting":
+                    # a launch that died without cleaning up (api crash, hung
+                    # Docker call): release the slot so it doesn't stay pinned
+                    if now - r["last_active"] > STARTING_TIMEOUT and not _lock_for(sid).locked():
+                        with closing(db()) as c, c:
+                            c.execute("UPDATE runs SET status='stopped' "
+                                      "WHERE sid=? AND status='starting'", (sid,))
+                        print("reaper: released stuck start", sid, flush=True)
+                elif _ws_count.get(sid, 0) == 0 and now - r["last_active"] > IDLE_TIMEOUT:
+                    await _close(sid)
+            except Exception as exc:  # one bad run must not stop the others
+                print("reaper:", sid, repr(exc), flush=True)
 
 
 @app.on_event("startup")
