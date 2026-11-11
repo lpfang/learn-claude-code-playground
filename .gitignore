@@ -1,0 +1,12 @@
+.env
+data/
+workspaces/
+__pycache__/
+dev/test-credentials.env
+site/.build/
+site/dist/
+dev/my-account.env
+deploy/DEPLOY.local.md
+.DS_Store
+.claude/
+*.pyc

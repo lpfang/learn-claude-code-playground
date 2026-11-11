@@ -1,0 +1,5 @@
+# Local debugging only: expose the gateway so dev/watch_events.py can read events.
+services:
+  gateway:
+    ports:
+      - "127.0.0.1:8080:8080"

@@ -1,0 +1,6 @@
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+httpx==0.28.1
+docker==7.1.0
+argon2-cffi==23.1.0
+pyyaml==6.0.2

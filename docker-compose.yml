@@ -1,0 +1,88 @@
+# Stack: api (web UI + sessions) -> sandboxes (one per run) -> gateway -> model provider
+#   docker compose --profile sandbox build          # build sandbox image too
+#   docker compose up -d --build                    # http://localhost:8310
+#   docker compose exec api python users.py add <name>
+#   docker compose --profile mock up -d --build     # fake upstream, no key
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d   # + gateway on 127.0.0.1:8080
+name: lcc
+services:
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+      args: &mirrors
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+        PIP_TRUSTED_HOST: ${PIP_TRUSTED_HOST:-}
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
+    environment:
+      EVENTS_TOKEN: ${EVENTS_TOKEN:?set EVENTS_TOKEN in .env}
+      GATEWAY_URL: http://gateway:8080
+      SANDBOX_IMAGE: lcc-sandbox
+      SANDBOX_NETWORK: lcc_sandbox-net
+      HOST_COURSE_DIR: ${PWD}/upstream
+      HOST_WORKSPACES_DIR: ${PWD}/workspaces
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
+      SANDBOX_MEM: ${SANDBOX_MEM:-1g}
+      SANDBOX_CPUS: ${SANDBOX_CPUS:-1}
+      MAX_RUNS_PER_USER: ${MAX_RUNS_PER_USER:-2}
+      MAX_RUNS_TOTAL: ${MAX_RUNS_TOTAL:-6}
+      IDLE_TIMEOUT: ${IDLE_TIMEOUT:-1800}
+      REAP_INTERVAL: ${REAP_INTERVAL:-60}
+      LOGIN_MAX_FAILS: ${LOGIN_MAX_FAILS:-5}
+      LOGIN_LOCK_SECONDS: ${LOGIN_LOCK_SECONDS:-900}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./upstream:/srv/course:ro
+      - ./workspaces:/srv/workspaces
+      - ./data/api:/data
+    ports:
+      - "${LCC_BIND:-127.0.0.1}:8310:8000"
+    depends_on: [gateway]
+    networks: [edge-net]
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: ./gateway
+      args: *mirrors
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+    volumes:
+      - ./data/gateway:/data
+    networks: [sandbox-net, edge-net]
+    restart: unless-stopped
+
+  mock-upstream:
+    profiles: [mock]
+    image: lcc-gateway-mock
+    build: ./gateway
+    command: ["uvicorn", "mock_upstream:app", "--host", "0.0.0.0", "--port", "9000", "--app-dir", "/dev-tools"]
+    volumes:
+      - ./dev:/dev-tools:ro
+    networks: [edge-net]
+
+  sandbox:
+    profiles: [sandbox]
+    build:
+      context: ./sandbox
+      args: *mirrors
+    image: lcc-sandbox
+    networks: [sandbox-net]       # internal: can reach gateway, nothing else
+    read_only: true
+    tmpfs: ["/tmp", "/home/learner"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1.0
+    volumes:
+      - ./upstream:/course:ro
+    stdin_open: true
+    tty: true
+
+networks:
+  sandbox-net:
+    internal: true
+  edge-net: {}

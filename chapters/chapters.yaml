@@ -1,0 +1,48 @@
+# Per-chapter teaching extras shown on the Run page.
+# verified: tested end-to-end with the configured model.
+s01:
+  verified: true
+  prompts:
+    - 创建 fib.py，打印前 10 个斐波那契数，然后运行它
+    - 列出当前目录所有文件，并统计每个文件的行数
+    - 写一个 hello.sh 脚本，加执行权限并运行
+  observe:
+    - 检查器里每一轮 LLM 调用，messages 数量是怎么增长的（1 → 3 → 5…）
+    - 只有一个 bash 工具：模型如何用 heredoc、管道把多件事塞进一条命令
+    - 模型不再调用工具时（stop_reason=end_turn），循环就结束了
+s02:
+  verified: true
+  prompts:
+    - 写 notes.md 包含三条关于 agent 的要点，读回来，再用 edit 工具把 agents 替换成 harnesses
+    - 找出工作区里所有 .py 文件，并读取第一个文件的内容
+  observe:
+    - tools 列表从 1 个变成 5 个，但循环代码一行没改
+    - 模型可能在同一轮里并行发起多个 tool_use
+    - 专用工具（read/write/edit）与 bash 相比，参数更结构化
+s03:
+  verified: true
+  prompts:
+    - 创建一个 tmp 目录，在里面写 3 个文件，然后把整个 tmp 目录删掉
+    - 运行 sudo ls（观察被拒绝）
+  observe:
+    - 危险命令直接被拒绝，模型收到的是一条错误 tool_result
+    - 需要审批的操作会在终端里问你 Allow? [y/N]，你的回答决定 tool_result 内容
+    - 拒绝后模型会怎么调整策略
+s04:
+  verified: true
+  prompts:
+    - 写一个 data.txt 包含 1 到 2000 每行一个数字，然后读取它
+    - 创建 app.py 并运行
+  observe:
+    - 终端里灰色的 [HOOK] 行：UserPromptSubmit / PreToolUse / PostToolUse / Stop 各在何时触发
+    - 大输出触发 PostToolUse 的提示
+    - hook 是在循环外挂上的回调，循环本身没有变化
+s05:
+  verified: true
+  prompts:
+    - 做一个小项目：calc.py 实现加减乘除，test_calc.py 写测试，并运行测试
+    - 把 notes.md 拆成三个按主题分类的文件，并写一个 index.md 链接它们
+  observe:
+    - 模型先调用 todo_write 列计划，再逐项执行并更新状态
+    - 检查器里 todo_write 的参数就是计划本身
+    - 多步任务中计划如何防止漏项

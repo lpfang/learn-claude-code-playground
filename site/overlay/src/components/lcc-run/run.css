@@ -1,0 +1,108 @@
+/* Run tab (overlay). Everything is scoped under .lcc-root so it cannot
+   leak into the upstream site; colours follow the site's .dark class. */
+.lcc-root {
+  --bg: #f4f4f5; --panel: #ffffff; --line: #e4e4e7; --text: #18181b; --muted: #71717a;
+  --accent: #c2410c; --accent-soft: #fff1e8; --blue: #2563eb; --blue-soft: #eef4ff;
+  --green: #15803d; --green-soft: #ecfdf3; --red: #b91c1c; --red-soft: #fef2f2;
+  --amber: #92400e; --amber-soft: #fffbeb; --think: #f6f5fb; --think-line: #e2def3; --think-text: #4b4670;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color: var(--text); font-size: 14px;
+}
+.dark .lcc-root {
+  --bg: #18181b; --panel: #0f0f11; --line: #2e2e33; --text: #f4f4f5; --muted: #a1a1aa;
+  --accent: #ea580c; --accent-soft: #2a1709; --blue: #60a5fa; --blue-soft: #0f1b33;
+  --green: #4ade80; --green-soft: #0b2416; --red: #f87171; --red-soft: #2b1111;
+  --amber: #fcd34d; --amber-soft: #2a2208; --think: #1b1a26; --think-line: #333049; --think-text: #c4bfe6;
+}
+.lcc-root .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px 24px; }
+.lcc-root .card h3 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
+.lcc-root .card h4 { margin: 14px 0 4px; font-weight: 600; }
+.lcc-root .card ul { padding-left: 20px; list-style: disc; line-height: 1.8; }
+.lcc-root .card .primary { margin-top: 12px; }
+.lcc-root button { font: inherit; cursor: pointer; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; padding: 5px 10px; }
+.lcc-root button:disabled { opacity: .5; cursor: default; }
+.lcc-root button.primary { background: var(--accent); color: #fff; border-color: var(--accent); padding: 8px 16px; }
+.lcc-root button.link { border: none; background: none; color: var(--blue); padding: 0; }
+.lcc-root input { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; width: 100%; background: var(--panel); color: var(--text); }
+.lcc-root code, .lcc-root pre { font-family: var(--mono); }
+.lcc-root .muted { color: var(--muted); }
+.lcc-root .small { font-size: 12px; }
+.lcc-root .grow { flex: 1; }
+.lcc-root .pad { padding: 24px; }
+.lcc-root .pad-s { padding: 4px 8px; }
+.lcc-root .error { color: var(--red); background: var(--red-soft); padding: 8px 10px; border-radius: 6px; margin: 8px 0; }
+.lcc-root .warn { color: var(--amber); background: var(--amber-soft); padding: 8px 10px; border-radius: 6px; }
+.lcc-root .login { max-width: 420px; display: flex; flex-direction: column; gap: 12px; }
+.lcc-root .login p { margin: 0; }
+.lcc-root .login label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
+.lcc-root .userbar { text-align: right; margin-bottom: 6px; }
+.lcc-root .run-start { padding: 32px 20px; max-width: 760px; margin: 0 auto; }
+.lcc-root .run-start h3 { margin-top: 0; }
+.lcc-root .run-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; padding: 12px; height: 100%; min-height: 0; }
+.lcc-root .run-left, .lcc-root .run-right { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.lcc-root .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.lcc-root .status { font-size: 12px; padding: 2px 8px; border-radius: 10px; }
+.lcc-root .status.on { background: var(--green-soft); color: var(--green); }
+.lcc-root .status.off { background: var(--bg); color: var(--muted); }
+.lcc-root .prompts { display: flex; gap: 6px; flex-wrap: wrap; }
+.lcc-root .chip { font-size: 12px; border-radius: 14px; padding: 4px 10px; background: var(--blue-soft); border-color: var(--line); color: var(--blue); max-width: 100%; text-align: left; }
+.lcc-root .term { flex: 3; min-height: 220px; background: #0f1115; border-radius: 8px; padding: 6px 4px 6px 8px; overflow: hidden; display: flex; }
+.lcc-root .term-inner { flex: 1; min-width: 0; min-height: 0; }
+.lcc-root .files { flex: 2; min-height: 140px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; }
+.lcc-root .files-body { display: flex; flex: 1; min-height: 0; }
+.lcc-root .tree { list-style: none; margin: 0; padding: 4px 0; overflow: auto; flex: 1; font-family: var(--mono); font-size: 12px; }
+.lcc-root .tree li { padding: 2px 8px; white-space: nowrap; }
+.lcc-root .tree li.file { cursor: pointer; }
+.lcc-root .tree li.file:hover, .lcc-root .tree li.sel { background: var(--blue-soft); }
+.lcc-root .preview { flex: 1.4; border-left: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; }
+.lcc-root .preview-head { display: flex; gap: 8px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.lcc-root .preview pre { margin: 0; padding: 8px 10px; overflow: auto; flex: 1; font-size: 12px; }
+.lcc-root .panel-title { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); font-weight: 600; flex-wrap: wrap; }
+.lcc-root .panel-title .muted { font-weight: 400; }
+.lcc-root .observe { background: var(--amber-soft); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+.lcc-root .observe summary { cursor: pointer; font-weight: 600; }
+.lcc-root .observe ul { margin: 6px 0 2px; padding-left: 20px; line-height: 1.7; }
+.lcc-root .inspector { flex: 1; min-height: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; }
+.lcc-root .chart { padding: 6px 12px 4px; border-bottom: 1px solid var(--line); }
+.lcc-root .chart svg { width: 100%; height: 36px; display: block; }
+.lcc-root .chart rect { fill: var(--accent); opacity: .75; }
+.lcc-root .ctx { padding: 6px 12px; border-bottom: 1px solid var(--line); max-height: 40%; overflow: auto; }
+.lcc-root .ctx summary { cursor: pointer; font-size: 13px; }
+.lcc-root .ctx h5 { margin: 10px 0 4px; }
+.lcc-root .ctx pre { white-space: pre-wrap; font-size: 12px; background: var(--bg); padding: 8px; border-radius: 6px; margin: 0; }
+.lcc-root .tool-def { margin: 4px 0; }
+.lcc-root .inspector-body { overflow: auto; flex: 1; padding: 10px 12px; }
+.lcc-root .marker { text-align: center; color: var(--muted); font-size: 12px; margin: 10px 0; }
+.lcc-root .turn { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 12px; overflow: hidden; }
+.lcc-root .turn-head { display: flex; gap: 10px; align-items: center; padding: 8px 10px; background: var(--bg); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.lcc-root .badge { font-size: 11px; padding: 1px 7px; border-radius: 10px; }
+.lcc-root .badge.info { background: var(--blue-soft); color: var(--blue); }
+.lcc-root .badge.warn { background: var(--amber-soft); color: var(--amber); }
+.lcc-root .badge.err { background: var(--red-soft); color: var(--red); }
+.lcc-root .section-label { font-size: 11px; color: var(--muted); padding: 8px 10px 2px; letter-spacing: .02em; }
+.lcc-root .blk { margin: 4px 10px; border-radius: 6px; padding: 6px 8px; border: 1px solid var(--line); position: relative; }
+.lcc-root .blk .tag { font-size: 10.5px; font-family: var(--mono); color: var(--muted); }
+.lcc-root .blk pre { margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; max-height: 360px; overflow: auto; }
+.lcc-root .blk .body { white-space: pre-wrap; margin-top: 2px; }
+.lcc-root .blk.text.user { background: var(--blue-soft); border-color: var(--line); }
+.lcc-root .blk.text.assistant { background: var(--panel); }
+.lcc-root .blk.thinking { background: var(--think); border-color: var(--think-line); font-size: 12.5px; }
+.lcc-root .blk.thinking summary { cursor: pointer; }
+.lcc-root .blk.thinking .body { color: var(--think-text); }
+.lcc-root .blk.tool-use { background: var(--accent-soft); border-color: var(--line); }
+.lcc-root .blk.tool-use .tool-name { font-family: var(--mono); font-weight: 600; margin-top: 2px; }
+.lcc-root .blk.tool-result { background: var(--green-soft); border-color: var(--line); }
+.lcc-root .blk.tool-result.err, .lcc-root .blk.err { background: var(--red-soft); border-color: var(--line); }
+.lcc-root .loop-end, .lcc-root .loop-cont { font-size: 12px; margin: 6px 10px 10px; padding: 5px 8px; border-radius: 6px; }
+.lcc-root .loop-end { background: var(--bg); color: var(--muted); }
+.lcc-root .loop-cont { background: var(--accent-soft); color: var(--accent); }
+.lcc-root pre.raw { margin: 0; padding: 10px; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; max-height: 600px; overflow: auto; }
+.lcc-root .run-grid { height: auto; padding: 0; grid-template-columns: 1fr; }
+.lcc-root .run-left .term { height: 380px; flex: none; }
+.lcc-root .files { height: 220px; flex: none; }
+.lcc-root .inspector { max-height: 80vh; }
+@container lccroot (min-width: 1100px) {
+  .lcc-root .run-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}
+.lcc-root { container: lccroot / inline-size; }
+.lcc-root .observe ul, .lcc-root .card ul { list-style: disc; }

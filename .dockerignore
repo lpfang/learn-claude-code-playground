@@ -1,0 +1,14 @@
+.env
+data
+workspaces
+web
+upstream/.git
+upstream/web/node_modules
+upstream/web/.next
+upstream/web/out
+site/.build
+site/dist
+**/node_modules
+**/__pycache__
+.git
+dev/test-credentials.env

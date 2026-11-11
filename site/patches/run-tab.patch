@@ -1,0 +1,35 @@
+--- a/src/app/[locale]/(learn)/[version]/client.tsx	2026-11-10 22:29:19
++++ b/src/app/[locale]/(learn)/[version]/client.tsx	2026-11-10 22:29:19
+@@ -9,7 +9,8 @@
+ import { ExecutionFlow } from "@/components/architecture/execution-flow";
+ import { SessionVisualization } from "@/components/visualizations";
+ import { Tabs } from "@/components/ui/tabs";
+-import { useTranslations } from "@/lib/i18n";
++import { useTranslations, useLocale } from "@/lib/i18n";
++import { RunTab } from "@/components/lcc-run/run-tab";
+ 
+ interface VersionDetailClientProps {
+   version: string;
+@@ -32,12 +33,14 @@
+   filename,
+ }: VersionDetailClientProps) {
+   const t = useTranslations("version");
++  const locale = useLocale();
+ 
+   const tabs = [
+     { id: "learn", label: t("tab_learn") },
+     { id: "simulate", label: t("tab_simulate") },
+     { id: "code", label: t("tab_code") },
+     { id: "deep-dive", label: t("tab_deep_dive") },
++    { id: "run", label: locale === "zh" ? "▶ 运行" : locale === "ja" ? "▶ 実行" : "▶ Run" },
+   ];
+ 
+   return (
+@@ -56,6 +59,7 @@
+             {activeTab === "code" && (
+               <SourceViewer source={source} filename={filename} />
+             )}
++            {activeTab === "run" && <RunTab version={version} />}
+             {activeTab === "deep-dive" && (
+               <div className="space-y-8">
+                 <section>

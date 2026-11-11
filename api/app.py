@@ -1,0 +1,665 @@
+"""lcc api: login, chapter content, run sessions (one sandbox container each),
+terminal bridge (WebSocket <-> container TTY), event stream proxy, workspace
+file browser, and the built web UI.
+
+The api never holds the LLM key; it only talks to the gateway with
+EVENTS_TOKEN (to register sessions and read their events).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import docker
+import httpx
+import yaml
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+from fastapi import (Depends, FastAPI, HTTPException, Request, Response,
+                     WebSocket, WebSocketDisconnect)
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from pydantic import BaseModel
+
+# ------------------------------------------------------------------ config
+GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway:8080").rstrip("/")
+EVENTS_TOKEN = os.environ["EVENTS_TOKEN"]
+SANDBOX_IMAGE = os.environ.get("SANDBOX_IMAGE", "lcc-sandbox")
+SANDBOX_NETWORK = os.environ.get("SANDBOX_NETWORK", "lcc_sandbox-net")
+COURSE_DIR = Path(os.environ.get("COURSE_DIR", "/srv/course"))          # inside api
+HOST_COURSE_DIR = os.environ["HOST_COURSE_DIR"]                         # on docker host
+WORKSPACES_DIR = Path(os.environ.get("WORKSPACES_DIR", "/srv/workspaces"))
+HOST_WORKSPACES_DIR = os.environ["HOST_WORKSPACES_DIR"]
+CHAPTERS_META = Path(os.environ.get("CHAPTERS_META", "/app/chapters.yaml"))
+DB_PATH = Path(os.environ.get("DB_PATH", "/data/api.db"))
+WEB_DIST = Path(os.environ.get("WEB_DIST", "/app/site"))
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
+MAX_RUNS_PER_USER = int(os.environ.get("MAX_RUNS_PER_USER", "2"))
+MAX_RUNS_TOTAL = int(os.environ.get("MAX_RUNS_TOTAL", "6"))
+IDLE_TIMEOUT = int(os.environ.get("IDLE_TIMEOUT", "1800"))
+REAP_INTERVAL = int(os.environ.get("REAP_INTERVAL", "60"))
+SANDBOX_MEM = os.environ.get("SANDBOX_MEM", "1g")
+SANDBOX_CPUS = float(os.environ.get("SANDBOX_CPUS", "1"))
+SANDBOX_PIDS = int(os.environ.get("SANDBOX_PIDS", "256"))
+SANDBOX_UID = 1000
+LOGIN_MAX_FAILS = int(os.environ.get("LOGIN_MAX_FAILS", "5"))     # per IP and per username
+LOGIN_LOCK_SECONDS = int(os.environ.get("LOGIN_LOCK_SECONDS", "900"))
+COOKIE = "lcc_session"
+LOGIN_TTL = 30 * 86400
+CHAPTER_RE = re.compile(r"^s\d{2}$")
+SID_RE = re.compile(r"^r[0-9a-f]{16}$")
+
+app = FastAPI(title="lcc-api", docs_url=None, redoc_url=None)
+ph = PasswordHasher()
+_docker: docker.DockerClient | None = None
+_http: httpx.AsyncClient | None = None
+_ws_count: dict[str, int] = {}
+
+
+# ------------------------------------------------------------------ db
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with closing(db()) as c, c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL,
+            pw_hash TEXT NOT NULL, created REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS logins(
+            token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS runs(
+            sid TEXT PRIMARY KEY, user_id INTEGER NOT NULL, chapter TEXT NOT NULL,
+            container_id TEXT, status TEXT NOT NULL,
+            created REAL NOT NULL, last_active REAL NOT NULL);
+        """)
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+# ------------------------------------------------------------------ auth
+class User(BaseModel):
+    id: int
+    username: str
+
+
+def _user_from_cookie(token: str | None) -> User | None:
+    if not token:
+        return None
+    with closing(db()) as c:
+        row = c.execute(
+            "SELECT u.id, u.username FROM logins l JOIN users u ON u.id=l.user_id "
+            "WHERE l.token_hash=? AND l.expires>?", (_hash_token(token), time.time())).fetchone()
+    return User(id=row["id"], username=row["username"]) if row else None
+
+
+def current_user(request: Request) -> User:
+    user = _user_from_cookie(request.cookies.get(COOKIE))
+    if not user:
+        raise HTTPException(401, "login required")
+    return user
+
+
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+# Failed-login throttle, in memory (one api process). Keys are "ip:<addr>" and
+# "user:<name>"; each holds timestamps of recent failures. Check-and-record has no
+# await in between, so a burst of parallel requests can't slip past the limit.
+_login_fails: dict[str, list[float]] = {}
+_DUMMY_HASH = ph.hash(secrets.token_urlsafe(16))
+
+
+def _locked_for(keys: list[str], now: float) -> int:
+    """Seconds until every key is below the limit again (0 = allowed)."""
+    wait = 0
+    for k in keys:
+        recent = [t for t in _login_fails.get(k, []) if now - t < LOGIN_LOCK_SECONDS]
+        _login_fails[k] = recent
+        if len(recent) >= LOGIN_MAX_FAILS:
+            wait = max(wait, int(recent[-LOGIN_MAX_FAILS] + LOGIN_LOCK_SECONDS - now) + 1)
+    return wait
+
+
+@app.post("/api/login")
+async def login(body: LoginBody, request: Request, response: Response):
+    now = time.time()
+    ip = request.client.host if request.client else "?"
+    keys = [f"ip:{ip}", f"user:{body.username.strip().lower()}"]
+    wait = _locked_for(keys, now)
+    if wait:
+        raise HTTPException(429, f"尝试次数过多，请 {max(1, (wait + 59) // 60)} 分钟后再试")
+    for k in keys:                      # count this attempt now; undone on success
+        _login_fails.setdefault(k, []).append(now)
+
+    with closing(db()) as c:
+        row = c.execute("SELECT id, pw_hash FROM users WHERE username=?",
+                        (body.username,)).fetchone()
+    ok = False
+    try:
+        # verify against a dummy hash for unknown users so timing doesn't reveal names
+        ok = await asyncio.to_thread(ph.verify, row["pw_hash"] if row else _DUMMY_HASH,
+                                     body.password) and row is not None
+    except VerifyMismatchError:
+        ok = False
+    if not ok:
+        await asyncio.sleep(0.8)
+        raise HTTPException(401, "用户名或密码错误")
+    for k in keys:
+        _login_fails.pop(k, None)
+    token = secrets.token_urlsafe(32)
+    with closing(db()) as c, c:
+        c.execute("INSERT INTO logins VALUES(?,?,?)",
+                  (_hash_token(token), row["id"], time.time() + LOGIN_TTL))
+    response.set_cookie(COOKIE, token, max_age=LOGIN_TTL, httponly=True,
+                        samesite="lax", secure=COOKIE_SECURE)
+    return {"username": body.username}
+
+
+@app.post("/api/logout")
+async def logout(request: Request, response: Response):
+    token = request.cookies.get(COOKIE)
+    if token:
+        with closing(db()) as c, c:
+            c.execute("DELETE FROM logins WHERE token_hash=?", (_hash_token(token),))
+    response.delete_cookie(COOKIE)
+    return {"ok": True}
+
+
+@app.get("/api/me")
+async def me(user: User = Depends(current_user)):
+    return user
+
+
+# ------------------------------------------------------------------ chapters
+def _chapter_meta() -> dict[str, Any]:
+    if CHAPTERS_META.exists():
+        return yaml.safe_load(CHAPTERS_META.read_text()) or {}
+    return {}
+
+
+def _chapter_dir(chapter: str) -> Path:
+    if not CHAPTER_RE.match(chapter):
+        raise HTTPException(404, "no such chapter")
+    for d in COURSE_DIR.glob(f"{chapter}_*"):
+        if (d / "code.py").exists():
+            return d
+    raise HTTPException(404, "no such chapter")
+
+
+def _readme(d: Path, lang: str) -> Path:
+    p = d / ("README.md" if lang == "en" else f"README.{lang}.md")
+    return p if p.exists() else d / "README.md"
+
+
+@app.get("/api/chapters")
+async def chapters(user: User = Depends(current_user)):
+    meta = _chapter_meta()
+    out = []
+    for d in sorted(COURSE_DIR.glob("s[0-9][0-9]_*")):
+        if not (d / "code.py").exists():
+            continue
+        cid = d.name[:3]
+        title = d.name[4:].replace("_", " ").title()
+        rd = _readme(d, "zh")
+        for line in rd.read_text(errors="replace").splitlines():
+            if line.startswith("# "):
+                title = line[2:].strip()
+                break
+        m = meta.get(cid, {}) or {}
+        out.append({"id": cid, "dir": d.name, "title": title,
+                    "verified": bool(m.get("verified")),
+                    "prompts": m.get("prompts", []),
+                    "observe": m.get("observe", [])})
+    return out
+
+
+@app.get("/api/chapters/{chapter}/readme")
+async def chapter_readme(chapter: str, lang: str = "zh", user: User = Depends(current_user)):
+    if lang not in ("zh", "en", "ja"):
+        lang = "zh"
+    return Response(_readme(_chapter_dir(chapter), lang).read_text(errors="replace"),
+                    media_type="text/markdown; charset=utf-8")
+
+
+@app.get("/api/chapters/{chapter}/code")
+async def chapter_code(chapter: str, user: User = Depends(current_user)):
+    return Response((_chapter_dir(chapter) / "code.py").read_text(errors="replace"),
+                    media_type="text/plain; charset=utf-8")
+
+
+@app.get("/api/chapters/{chapter}/assets/{path:path}")
+async def chapter_asset(chapter: str, path: str, user: User = Depends(current_user)):
+    root = _chapter_dir(chapter).resolve()
+    target = (root / path).resolve()
+    if root not in target.parents or not target.is_file() or target.suffix not in (
+            ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp"):
+        raise HTTPException(404)
+    return FileResponse(target, headers={"Cache-Control": "no-cache"})
+
+
+# ------------------------------------------------------------------ runs
+def _run(sid: str, user: User) -> sqlite3.Row:
+    if not SID_RE.match(sid):
+        raise HTTPException(404)
+    with closing(db()) as c:
+        row = c.execute("SELECT * FROM runs WHERE sid=? AND user_id=?", (sid, user.id)).fetchone()
+    if not row:
+        raise HTTPException(404, "no such run")
+    return row
+
+
+def _touch(sid: str) -> None:
+    with closing(db()) as c, c:
+        c.execute("UPDATE runs SET last_active=? WHERE sid=?", (time.time(), sid))
+
+
+def _set_status(sid: str, status: str, container_id: str | None = None) -> None:
+    with closing(db()) as c, c:
+        if container_id is None:
+            c.execute("UPDATE runs SET status=? WHERE sid=?", (status, sid))
+        else:
+            c.execute("UPDATE runs SET status=?, container_id=? WHERE sid=?",
+                      (status, container_id, sid))
+
+
+def _container_name(sid: str) -> str:
+    return f"lcc-run-{sid}"
+
+
+def _remove_container(sid: str) -> None:
+    try:
+        _docker.containers.get(_container_name(sid)).remove(force=True)
+    except docker.errors.NotFound:
+        pass
+
+
+def _start_container(sid: str, chapter: str) -> str:
+    _remove_container(sid)
+    c = _docker.containers.run(
+        SANDBOX_IMAGE, command=[chapter], name=_container_name(sid), detach=True,
+        tty=True, stdin_open=True, network=SANDBOX_NETWORK, working_dir="/workspace",
+        environment={
+            "ANTHROPIC_BASE_URL": f"{GATEWAY_URL}/s/{sid}",
+            "ANTHROPIC_API_KEY": "sandbox",
+            "MODEL_ID": "sandbox-model",
+            "TERM": "xterm-256color",
+            "LANG": "C.UTF-8",
+        },
+        volumes={
+            HOST_COURSE_DIR: {"bind": "/course", "mode": "ro"},
+            f"{HOST_WORKSPACES_DIR}/{sid}": {"bind": "/workspace", "mode": "rw"},
+        },
+        read_only=True, tmpfs={"/tmp": "", "/home/learner": ""},
+        cap_drop=["ALL"], security_opt=["no-new-privileges:true"],
+        pids_limit=SANDBOX_PIDS, mem_limit=SANDBOX_MEM, memswap_limit=SANDBOX_MEM,
+        nano_cpus=int(SANDBOX_CPUS * 1_000_000_000),
+        labels={"lcc.sid": sid, "lcc.chapter": chapter},
+    )
+    return c.id
+
+
+async def _gateway(method: str, path: str, **kw) -> httpx.Response:
+    r = await _http.request(method, f"{GATEWAY_URL}{path}",
+                            headers={"Authorization": f"Bearer {EVENTS_TOKEN}"}, **kw)
+    r.raise_for_status()
+    return r
+
+
+class RunBody(BaseModel):
+    chapter: str
+
+
+def _run_public(row: sqlite3.Row) -> dict:
+    return {"sid": row["sid"], "chapter": row["chapter"], "status": row["status"],
+            "created": row["created"], "last_active": row["last_active"]}
+
+
+@app.get("/api/runs")
+async def list_runs(user: User = Depends(current_user)):
+    with closing(db()) as c:
+        rows = c.execute("SELECT * FROM runs WHERE user_id=? ORDER BY created DESC LIMIT 50",
+                         (user.id,)).fetchall()
+    return [_run_public(r) for r in rows]
+
+
+@app.post("/api/runs")
+async def create_run(body: RunBody, user: User = Depends(current_user)):
+    _chapter_dir(body.chapter)
+    with closing(db()) as c:
+        mine = c.execute("SELECT COUNT(*) FROM runs WHERE user_id=? AND status='running'",
+                         (user.id,)).fetchone()[0]
+        total = c.execute("SELECT COUNT(*) FROM runs WHERE status='running'").fetchone()[0]
+    if mine >= MAX_RUNS_PER_USER:
+        raise HTTPException(429, f"每人最多同时运行 {MAX_RUNS_PER_USER} 个会话，请先结束一个")
+    if total >= MAX_RUNS_TOTAL:
+        raise HTTPException(429, "服务器繁忙，请稍后再试")
+
+    sid = "r" + secrets.token_hex(8)
+    ws = WORKSPACES_DIR / sid
+    ws.mkdir(parents=True)
+    os.chown(ws, SANDBOX_UID, SANDBOX_UID)
+    now = time.time()
+    with closing(db()) as c, c:
+        c.execute("INSERT INTO runs VALUES(?,?,?,?,?,?,?)",
+                  (sid, user.id, body.chapter, None, "starting", now, now))
+    await _gateway("POST", f"/admin/sessions/{sid}", json={"user": user.username})
+    await _gateway("POST", f"/events/{sid}",
+                   json={"type": "run_start", "chapter": body.chapter, "user": user.username})
+    cid = await asyncio.to_thread(_start_container, sid, body.chapter)
+    _set_status(sid, "running", cid)
+    return {"sid": sid, "chapter": body.chapter, "status": "running"}
+
+
+@app.post("/api/runs/{sid}/restart")
+async def restart_run(sid: str, user: User = Depends(current_user)):
+    row = _run(sid, user)
+    if row["status"] == "closed":
+        raise HTTPException(409, "会话已关闭")
+    await _gateway("POST", f"/admin/sessions/{sid}", json={"user": user.username})
+    await _gateway("POST", f"/events/{sid}", json={"type": "run_restart"})
+    cid = await asyncio.to_thread(_start_container, sid, row["chapter"])
+    _set_status(sid, "running", cid)
+    _touch(sid)
+    return {"sid": sid, "status": "running"}
+
+
+async def _close(sid: str) -> None:
+    await asyncio.to_thread(_remove_container, sid)
+    try:
+        await _gateway("DELETE", f"/admin/sessions/{sid}")
+        await _gateway("POST", f"/events/{sid}", json={"type": "run_end"})
+    except httpx.HTTPError:
+        pass
+    _set_status(sid, "closed")
+
+
+@app.delete("/api/runs/{sid}")
+async def delete_run(sid: str, user: User = Depends(current_user)):
+    _run(sid, user)
+    await _close(sid)
+    return {"sid": sid, "status": "closed"}
+
+
+# ------------------------------------------------------------------ terminal
+@app.websocket("/api/runs/{sid}/tty")
+async def tty(ws: WebSocket, sid: str):
+    origin = ws.headers.get("origin", "")
+    host = ws.headers.get("host", "")
+    if origin and origin.split("://", 1)[-1] != host:
+        await ws.close(code=4403)
+        return
+    user = _user_from_cookie(ws.cookies.get(COOKIE))
+    if not user:
+        await ws.close(code=4401)
+        return
+    try:
+        row = _run(sid, user)
+    except HTTPException:
+        await ws.close(code=4404)
+        return
+    await ws.accept()
+    if row["status"] != "running":
+        await ws.send_text(json.dumps({"t": "exit", "code": None, "status": row["status"]}))
+        await ws.close()
+        return
+
+    try:
+        container = await asyncio.to_thread(_docker.containers.get, _container_name(sid))
+    except docker.errors.NotFound:
+        _set_status(sid, "stopped")
+        await ws.send_text(json.dumps({"t": "exit", "code": None, "status": "stopped"}))
+        await ws.close()
+        return
+
+    # A dedicated client per terminal: an attach hijacks its HTTP connection,
+    # and sharing the pooled client lets concurrent calls steal that stream.
+    dcli = docker.from_env().api
+    sock = await asyncio.to_thread(
+        dcli.attach_socket, container.id,
+        {"stdin": 1, "stdout": 1, "stderr": 1, "stream": 1, "logs": 1})
+    raw = sock._sock
+    loop = asyncio.get_running_loop()
+    out_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+    _ws_count[sid] = _ws_count.get(sid, 0) + 1
+    _touch(sid)
+
+    def reader():
+        try:
+            while True:
+                data = raw.recv(65536)
+                if not data:
+                    break
+                loop.call_soon_threadsafe(out_q.put_nowait, data)
+        except OSError:
+            pass
+        loop.call_soon_threadsafe(out_q.put_nowait, None)
+
+    threading.Thread(target=reader, daemon=True).start()
+
+    async def pump_out():
+        while True:
+            data = await out_q.get()
+            if data is None:
+                break
+            await ws.send_bytes(data)
+        # stream closed: container exited (or detached)
+        code = None
+        try:
+            res = await asyncio.to_thread(container.wait, timeout=3)
+            code = res.get("StatusCode")
+            _set_status(sid, "stopped")
+        except docker.errors.NotFound:
+            _set_status(sid, "stopped")
+        except Exception:
+            pass  # still running: we were merely detached
+        await ws.send_text(json.dumps({"t": "exit", "code": code, "status": "stopped"}))
+
+    async def pump_in():
+        while True:
+            msg = await ws.receive_text()
+            m = json.loads(msg)
+            if m.get("t") == "i":
+                await asyncio.to_thread(raw.sendall, m["d"].encode())
+                _touch(sid)
+            elif m.get("t") == "r":
+                rows, cols = int(m["r"]), int(m["c"])
+                if 0 < rows < 500 and 0 < cols < 1000:
+                    await asyncio.to_thread(dcli.resize, container.id, rows, cols)
+
+    out_task = asyncio.create_task(pump_out())
+    in_task = asyncio.create_task(pump_in())
+    try:
+        await asyncio.wait({out_task, in_task}, return_when=asyncio.FIRST_COMPLETED)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        for t in (out_task, in_task):
+            t.cancel()
+            if t.done() and not t.cancelled():
+                t.exception()  # mark retrieved (disconnects are expected)
+        try:
+            raw.close()
+        except OSError:
+            pass
+        dcli.close()
+        _ws_count[sid] -= 1
+        try:
+            await ws.close()
+        except RuntimeError:
+            pass
+
+
+# ------------------------------------------------------------------ events
+@app.get("/api/runs/{sid}/events")
+async def run_events(sid: str, request: Request, user: User = Depends(current_user)):
+    _run(sid, user)
+    after = request.headers.get("last-event-id") or request.query_params.get("after") or "0"
+    url = f"{GATEWAY_URL}/events/{sid}?after={int(after)}"
+
+    async def relay():
+        async with _http.stream("GET", url, headers={"Authorization": f"Bearer {EVENTS_TOKEN}"},
+                                timeout=httpx.Timeout(None, connect=10)) as r:
+            async for chunk in r.aiter_raw():
+                if await request.is_disconnected():
+                    break
+                yield chunk
+
+    return StreamingResponse(relay(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ------------------------------------------------------------------ files
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
+MAX_ENTRIES = 2000
+MAX_FILE = 256 * 1024
+
+
+def _ws_root(sid: str) -> Path:
+    return (WORKSPACES_DIR / sid).resolve()
+
+
+@app.get("/api/runs/{sid}/files")
+async def run_files(sid: str, user: User = Depends(current_user)):
+    _run(sid, user)
+    root = _ws_root(sid)
+    entries: list[dict] = []
+
+    def walk(d: Path, rel: str, depth: int):
+        if depth > 8 or len(entries) >= MAX_ENTRIES:
+            return
+        try:
+            items = sorted(os.scandir(d), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name))
+        except OSError:
+            return
+        for e in items:
+            if len(entries) >= MAX_ENTRIES:
+                return
+            p = f"{rel}{e.name}"
+            if e.is_symlink():
+                entries.append({"path": p, "type": "link", "target": os.readlink(e.path)})
+            elif e.is_dir(follow_symlinks=False):
+                entries.append({"path": p, "type": "dir"})
+                if e.name not in SKIP_DIRS:
+                    walk(Path(e.path), p + "/", depth + 1)
+            else:
+                st = e.stat(follow_symlinks=False)
+                entries.append({"path": p, "type": "file", "size": st.st_size, "mtime": st.st_mtime})
+
+    await asyncio.to_thread(walk, root, "", 0)
+    return {"entries": entries, "truncated": len(entries) >= MAX_ENTRIES}
+
+
+@app.get("/api/runs/{sid}/file")
+async def run_file(sid: str, path: str, user: User = Depends(current_user)):
+    _run(sid, user)
+    root = _ws_root(sid)
+    target = Path(os.path.realpath(root / path))   # follows links, then must stay inside
+    if root != target and root not in target.parents:
+        raise HTTPException(403, "outside workspace")
+    if not target.is_file():
+        raise HTTPException(404)
+    size = target.stat().st_size
+    with target.open("rb") as fh:
+        data = fh.read(MAX_FILE)
+    if b"\0" in data[:8192]:
+        return {"path": path, "size": size, "binary": True, "content": None}
+    return {"path": path, "size": size, "binary": False, "truncated": size > MAX_FILE,
+            "content": data.decode("utf-8", errors="replace")}
+
+
+# ------------------------------------------------------------------ lifecycle
+async def _reaper():
+    """Close sessions nobody is watching once they've been idle IDLE_TIMEOUT.
+    Covers both live sandboxes and ones whose program already exited
+    ('stopped'), whose containers would otherwise linger until a manual close."""
+    while True:
+        await asyncio.sleep(REAP_INTERVAL)
+        try:
+            with closing(db()) as c:
+                rows = c.execute("SELECT sid, last_active FROM runs "
+                                 "WHERE status IN ('running', 'stopped')").fetchall()
+            for r in rows:
+                if _ws_count.get(r["sid"], 0) == 0 and time.time() - r["last_active"] > IDLE_TIMEOUT:
+                    await _close(r["sid"])
+        except Exception as exc:  # keep reaping
+            print("reaper:", repr(exc), flush=True)
+
+
+@app.on_event("startup")
+async def startup():
+    global _docker, _http
+    init_db()
+    WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
+    _docker = docker.from_env()
+    _http = httpx.AsyncClient(timeout=30)
+    # containers that died while we were down
+    with closing(db()) as c:
+        rows = c.execute("SELECT sid FROM runs WHERE status IN ('running','starting')").fetchall()
+    for r in rows:
+        try:
+            st = _docker.containers.get(_container_name(r["sid"])).status
+            if st != "running":
+                _set_status(r["sid"], "stopped")
+        except docker.errors.NotFound:
+            _set_status(r["sid"], "stopped")
+    asyncio.create_task(_reaper())
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    if _http:
+        await _http.aclose()
+
+
+# ------------------------------------------------------------------ web UI
+# The site is the upstream Next.js static export (+ our Run tab overlay).
+# Next fingerprints everything under /_next/static -> cache forever; HTML and
+# the rest must revalidate so a redeploy is picked up without a hard refresh.
+DEFAULT_LOCALE = os.environ.get("DEFAULT_LOCALE", "zh")
+
+
+def _static(target: Path, rel: str, status: int = 200) -> FileResponse:
+    cache = ("public, max-age=31536000, immutable" if rel.startswith("_next/static/")
+             else "no-cache")
+    return FileResponse(target, status_code=status, headers={"Cache-Control": cache})
+
+
+@app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+async def web(path: str, request: Request):
+    if path.startswith("api/"):
+        raise HTTPException(404)
+    if path in ("", "index.html"):
+        return RedirectResponse(f"/{DEFAULT_LOCALE}/", status_code=302)
+    root = WEB_DIST.resolve()
+    target = (root / path).resolve()
+    if root != target and root not in target.parents:
+        raise HTTPException(404)
+    if target.is_file():
+        return _static(target, path)
+    if target.is_dir() and (target / "index.html").is_file():
+        if not path.endswith("/"):   # export uses trailingSlash: true
+            q = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse(f"/{path}/{q}", status_code=308)
+        return _static(target / "index.html", path)
+    not_found = root / "404.html"
+    if not_found.is_file():
+        return _static(not_found, "404.html", status=404)
+    return JSONResponse({"error": "site not built"}, status_code=503)
