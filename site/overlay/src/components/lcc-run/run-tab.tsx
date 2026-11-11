@@ -48,6 +48,8 @@ const TEXT = {
     sendHint: "发送到终端",
     exitText: (c: number | null) => `进程已退出${c != null ? `，退出码 ${c}` : ""}。点「重启进程」可以在同一工作区重新运行`,
     loading: "加载中…",
+    meFailed: "暂时连不上服务器，这不是登录问题。",
+    retry: "重试",
   },
   en: {
     loginTitle: "Sign in to run",
@@ -73,6 +75,8 @@ const TEXT = {
     sendHint: "Send to terminal",
     exitText: (c: number | null) => `process exited${c != null ? ` with code ${c}` : ""}. Use Restart to run again in the same workspace`,
     loading: "Loading…",
+    meFailed: "Can't reach the server right now. This is not a login problem.",
+    retry: "Retry",
   },
 };
 
@@ -129,11 +133,20 @@ export function RunTab({ version }: { version: string }) {
   const [events, setEvents] = useState<GatewayEvent[]>([]);
   const sendRef = useRef<((s: string) => void) | null>(null);
 
-  useEffect(() => {
+  // Only a 401 means "not logged in"; network errors and 5xx are shown as a
+  // service problem with a retry, so users aren't sent to the login form.
+  const [meError, setMeError] = useState("");
+  const checkMe = useCallback(() => {
+    setMeError("");
+    setUser(undefined);
     api<{ username: string }>("/api/me")
       .then((u) => setUser(u.username))
-      .catch((e) => setUser(e instanceof ApiError && e.status === 401 ? null : null));
+      .catch((e) => {
+        if (e instanceof ApiError && e.status === 401) setUser(null);
+        else setMeError(e instanceof Error ? e.message : String(e));
+      });
   }, []);
+  useEffect(checkMe, [checkMe]);
 
   const load = useCallback(async () => {
     const all = await api<Run[]>("/api/runs");
@@ -185,7 +198,13 @@ export function RunTab({ version }: { version: string }) {
   };
 
   let body;
-  if (user === undefined) body = <div className="muted pad">{t.loading}</div>;
+  if (meError) body = (
+    <div className="pad">
+      <div className="error">{t.meFailed}（{meError}）</div>
+      <button onClick={checkMe}>{t.retry}</button>
+    </div>
+  );
+  else if (user === undefined) body = <div className="muted pad">{t.loading}</div>;
   else if (user === null) body = <Login t={t} onLogin={setUser} />;
   else if (runs === null) body = <div className="muted pad">{t.loading}</div>;
   else if (!active) {

@@ -280,6 +280,17 @@ def _set_status(sid: str, status: str, container_id: str | None = None) -> None:
                       (status, container_id, sid))
 
 
+def _mark_stopped(sid: str, container_id: str | None = None) -> None:
+    """running -> stopped, but only if the run still belongs to that container:
+    a restart replaces the container, and the old terminal must not clobber it."""
+    with closing(db()) as c, c:
+        if container_id:
+            c.execute("UPDATE runs SET status='stopped' WHERE sid=? AND status='running' "
+                      "AND container_id=?", (sid, container_id))
+        else:
+            c.execute("UPDATE runs SET status='stopped' WHERE sid=? AND status='running'", (sid,))
+
+
 def _container_name(sid: str) -> str:
     return f"lcc-run-{sid}"
 
@@ -340,44 +351,72 @@ async def list_runs(user: User = Depends(current_user)):
     return [_run_public(r) for r in rows]
 
 
+# Capacity accounting: a run holds a slot while it is 'starting' or 'running'.
+# Checking the limits and claiming the slot happen in one synchronous block (no
+# await in between, single api process), so parallel requests can't both pass.
+ACTIVE = ("starting", "running")
+
+
+def _claim_slot(user: User, sid: str | None = None, chapter: str | None = None) -> str:
+    """Check limits and mark a run 'starting'. New run if sid is None, else restart."""
+    with closing(db()) as c, c:
+        c.execute("BEGIN IMMEDIATE")
+        q = "SELECT COUNT(*) FROM runs WHERE status IN (?,?)"
+        mine = c.execute(q + " AND user_id=?", (*ACTIVE, user.id)).fetchone()[0]
+        total = c.execute(q, ACTIVE).fetchone()[0]
+        if sid is not None:
+            row = c.execute("SELECT status FROM runs WHERE sid=?", (sid,)).fetchone()
+            if row["status"] == "closed":
+                raise HTTPException(409, "会话已关闭")
+            if row["status"] == "starting":
+                raise HTTPException(409, "会话正在启动，请稍候")
+            if row["status"] == "running":      # restarting replaces its own slot
+                mine, total = mine - 1, total - 1
+        if mine >= MAX_RUNS_PER_USER:
+            raise HTTPException(429, f"每人最多同时运行 {MAX_RUNS_PER_USER} 个会话，请先结束一个")
+        if total >= MAX_RUNS_TOTAL:
+            raise HTTPException(429, "服务器繁忙，请稍后再试")
+        now = time.time()
+        if sid is None:
+            sid = "r" + secrets.token_hex(8)
+            c.execute("INSERT INTO runs VALUES(?,?,?,?,?,?,?)",
+                      (sid, user.id, chapter, None, "starting", now, now))
+        else:
+            c.execute("UPDATE runs SET status='starting', last_active=? WHERE sid=?", (now, sid))
+    return sid
+
+
+async def _launch(sid: str, chapter: str, user: User, event: dict, failed_status: str) -> None:
+    """Register with the gateway and start the container; release the slot on failure."""
+    try:
+        await _gateway("POST", f"/admin/sessions/{sid}", json={"user": user.username})
+        await _gateway("POST", f"/events/{sid}", json=event)
+        cid = await asyncio.to_thread(_start_container, sid, chapter)
+    except Exception:
+        await asyncio.to_thread(_remove_container, sid)
+        _set_status(sid, failed_status)
+        raise HTTPException(503, "沙箱启动失败，请稍后再试")
+    _set_status(sid, "running", cid)
+
+
 @app.post("/api/runs")
 async def create_run(body: RunBody, user: User = Depends(current_user)):
     _chapter_dir(body.chapter)
-    with closing(db()) as c:
-        mine = c.execute("SELECT COUNT(*) FROM runs WHERE user_id=? AND status='running'",
-                         (user.id,)).fetchone()[0]
-        total = c.execute("SELECT COUNT(*) FROM runs WHERE status='running'").fetchone()[0]
-    if mine >= MAX_RUNS_PER_USER:
-        raise HTTPException(429, f"每人最多同时运行 {MAX_RUNS_PER_USER} 个会话，请先结束一个")
-    if total >= MAX_RUNS_TOTAL:
-        raise HTTPException(429, "服务器繁忙，请稍后再试")
-
-    sid = "r" + secrets.token_hex(8)
+    sid = _claim_slot(user, chapter=body.chapter)
     ws = WORKSPACES_DIR / sid
     ws.mkdir(parents=True)
     os.chown(ws, SANDBOX_UID, SANDBOX_UID)
-    now = time.time()
-    with closing(db()) as c, c:
-        c.execute("INSERT INTO runs VALUES(?,?,?,?,?,?,?)",
-                  (sid, user.id, body.chapter, None, "starting", now, now))
-    await _gateway("POST", f"/admin/sessions/{sid}", json={"user": user.username})
-    await _gateway("POST", f"/events/{sid}",
-                   json={"type": "run_start", "chapter": body.chapter, "user": user.username})
-    cid = await asyncio.to_thread(_start_container, sid, body.chapter)
-    _set_status(sid, "running", cid)
+    await _launch(sid, body.chapter, user,
+                  {"type": "run_start", "chapter": body.chapter, "user": user.username},
+                  failed_status="closed")
     return {"sid": sid, "chapter": body.chapter, "status": "running"}
 
 
 @app.post("/api/runs/{sid}/restart")
 async def restart_run(sid: str, user: User = Depends(current_user)):
     row = _run(sid, user)
-    if row["status"] == "closed":
-        raise HTTPException(409, "会话已关闭")
-    await _gateway("POST", f"/admin/sessions/{sid}", json={"user": user.username})
-    await _gateway("POST", f"/events/{sid}", json={"type": "run_restart"})
-    cid = await asyncio.to_thread(_start_container, sid, row["chapter"])
-    _set_status(sid, "running", cid)
-    _touch(sid)
+    _claim_slot(user, sid=sid)
+    await _launch(sid, row["chapter"], user, {"type": "run_restart"}, failed_status="stopped")
     return {"sid": sid, "status": "running"}
 
 
@@ -424,8 +463,15 @@ async def tty(ws: WebSocket, sid: str):
     try:
         container = await asyncio.to_thread(_docker.containers.get, _container_name(sid))
     except docker.errors.NotFound:
-        _set_status(sid, "stopped")
+        _mark_stopped(sid)
         await ws.send_text(json.dumps({"t": "exit", "code": None, "status": "stopped"}))
+        await ws.close()
+        return
+    if container.status != "running":
+        # died while nobody was attached (OOM, killed): attaching would just hang
+        _mark_stopped(sid, container.id)
+        code = (container.attrs.get("State") or {}).get("ExitCode")
+        await ws.send_text(json.dumps({"t": "exit", "code": code, "status": "stopped"}))
         await ws.close()
         return
 
@@ -465,9 +511,9 @@ async def tty(ws: WebSocket, sid: str):
         try:
             res = await asyncio.to_thread(container.wait, timeout=3)
             code = res.get("StatusCode")
-            _set_status(sid, "stopped")
+            _mark_stopped(sid, container.id)
         except docker.errors.NotFound:
-            _set_status(sid, "stopped")
+            _mark_stopped(sid, container.id)
         except Exception:
             pass  # still running: we were merely detached
         await ws.send_text(json.dumps({"t": "exit", "code": code, "status": "stopped"}))
@@ -512,6 +558,8 @@ async def tty(ws: WebSocket, sid: str):
 async def run_events(sid: str, request: Request, user: User = Depends(current_user)):
     _run(sid, user)
     after = request.headers.get("last-event-id") or request.query_params.get("after") or "0"
+    if not after.isdigit() or len(after) > 12:
+        raise HTTPException(400, "bad event cursor")
     url = f"{GATEWAY_URL}/events/{sid}?after={int(after)}"
 
     async def relay():

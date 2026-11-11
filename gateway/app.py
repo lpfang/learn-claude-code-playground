@@ -40,6 +40,11 @@ UPSTREAM_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "300"))
 # register sessions with {"user": ...}.
 DAILY_TOKENS_PER_USER = int(os.environ.get("DAILY_TOKENS_PER_USER", "2000000"))
 DAILY_TOKENS_TOTAL = int(os.environ.get("DAILY_TOKENS_TOTAL", "6000000"))
+# Caps are checked before each call, so one call can overshoot by at most its
+# own size; clamp max_tokens to keep that bounded. 0 = don't clamp.
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "16384"))
+# The only non-/messages endpoint sandboxes may reach with the platform key.
+PASSTHROUGH_ALLOW = {("POST", "messages/count_tokens")}
 
 SID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 # Hop-by-hop / auth headers we never forward from the sandbox.
@@ -106,6 +111,24 @@ def _add_usage(sid: str, usage: Any) -> None:
     if user:
         u["users"][user] = u["users"].get(user, 0) + n
     _write_json(DATA_DIR / "usage.json", u)
+
+
+def _stream_usage(line: bytes, usage: dict[str, Any]) -> None:
+    """Fold one SSE line's usage numbers into `usage` (later values win:
+    message_delta reports cumulative totals)."""
+    line = line.strip()
+    if not line.startswith(b"data:"):
+        return
+    try:
+        ev = json.loads(line[5:])
+    except ValueError:
+        return
+    if not isinstance(ev, dict):
+        return
+    u = (ev.get("message") or {}).get("usage") if ev.get("type") == "message_start" \
+        else ev.get("usage")
+    if isinstance(u, dict):
+        usage.update({k: v for k, v in u.items() if isinstance(v, int)})
 
 
 def _cap_response(msg: str) -> JSONResponse:
@@ -219,6 +242,10 @@ async def proxy_messages(sid: str, request: Request):
     requested_model = body.get("model")
     if MODEL_OVERRIDE:
         body["model"] = MODEL_OVERRIDE
+    if MAX_OUTPUT_TOKENS:
+        mt = body.get("max_tokens")
+        body["max_tokens"] = min(mt, MAX_OUTPUT_TOKENS) if isinstance(mt, int) and mt > 0 \
+            else MAX_OUTPUT_TOKENS
 
     url = f"{UPSTREAM_BASE_URL}/v1/messages"
     headers = _upstream_headers(request)
@@ -238,18 +265,33 @@ async def proxy_messages(sid: str, request: Request):
     }
 
     if body.get("stream"):
-        # Lesson code is non-streaming; pass streams through, record request only.
+        # Lesson code is non-streaming, but streams must still count toward the
+        # caps: read usage from the SSE events (message_start carries input
+        # tokens, message_delta the running output total) as they pass through.
         req = _client.build_request("POST", url, headers=headers, json=body)
-        upstream = await _client.send(req, stream=True)
+        try:
+            upstream = await _client.send(req, stream=True)
+        except httpx.HTTPError as exc:
+            return JSONResponse({"type": "error", "error": {"type": "api_error",
+                                 "message": f"gateway: upstream unreachable: {exc!r}"}},
+                                status_code=502)
 
         async def relay():
+            usage: dict[str, Any] = {}
+            buf = b""
             try:
                 async for chunk in upstream.aiter_raw():
                     yield chunk
+                    buf += chunk
+                    *lines, buf = buf.split(b"\n")
+                    for line in lines:
+                        _stream_usage(line, usage)
             finally:
                 await upstream.aclose()
+                _stream_usage(buf, usage)
+                _add_usage(sid, usage)
                 await _emit(sid, {**base_event, "status": upstream.status_code,
-                                  "streamed": True,
+                                  "streamed": True, "usage": usage or None,
                                   "latency_ms": int((time.time() - started) * 1000)})
 
         return StreamingResponse(relay(), status_code=upstream.status_code,
@@ -283,10 +325,16 @@ async def proxy_messages(sid: str, request: Request):
                     media_type=upstream.headers.get("content-type", "application/json"))
 
 
-@app.api_route("/s/{sid}/v1/{path:path}", methods=["GET", "POST"])
+@app.api_route("/s/{sid}/v1/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 async def proxy_other(sid: str, path: str, request: Request):
-    """Pass-through for anything else the SDK may call (e.g. count_tokens)."""
+    """Pass-through for the few other endpoints lesson code may need. Anything
+    else (files, batches, admin APIs...) is refused so the platform key can't
+    be used beyond what the course requires."""
     _check_sid(sid)
+    if (request.method, path.strip("/")) not in PASSTHROUGH_ALLOW:
+        return JSONResponse({"type": "error", "error": {"type": "not_found_error",
+                             "message": f"gateway: /v1/{path} is not available here"}},
+                            status_code=404)
     capped = _over_cap(sid)
     if capped:
         return _cap_response(capped)
