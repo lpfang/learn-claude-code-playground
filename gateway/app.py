@@ -36,6 +36,11 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 # dev: accept any session id; prod: only ids registered via /admin/sessions
 ALLOW_ANY_SESSION = os.environ.get("ALLOW_ANY_SESSION", "0") == "1"
 UPSTREAM_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "300"))
+# Hard wall-clock limit for one model call; the call is aborted after this.
+REQUEST_DEADLINE = float(os.environ.get("REQUEST_DEADLINE", "300"))
+# Largest request body accepted (bounds a single call's input budget).
+SUBSCRIBER_QUEUE = 200          # events buffered per live inspector connection
+MAX_REQUEST_BYTES = int(os.environ.get("MAX_REQUEST_BYTES", str(1024 * 1024)))
 # Daily token caps (input+output, reset at 00:00 UTC+8). 0 = no cap. They bound
 # what a leaked/guessed account can spend; the per-user cap needs the api to
 # register sessions with {"user": ...}.
@@ -101,11 +106,12 @@ def _usage_today() -> dict[str, Any]:
 
 def _reserve(sid: str, n: int) -> tuple[int | None, str | None]:
     """Admit a call that may use up to n tokens: (reservation id, None), or
-    (None, reason) when it doesn't fit under the caps."""
+    (None, reason) when it doesn't fit under the caps. The billing user is
+    pinned here, so a session closed mid-call still bills the right person."""
     global _next_res
     now = time.time()
     for k in [k for k, (deadline, _, _) in _inflight.items() if deadline < now]:
-        del _inflight[k]
+        del _inflight[k]                     # leak guard only; see REQUEST_DEADLINE
     u, user = _usage_today(), _owner.get(sid)
     held_total = sum(t for _, _, t in _inflight.values())
     held_user = sum(t for _, who, t in _inflight.values() if who == user)
@@ -115,52 +121,58 @@ def _reserve(sid: str, n: int) -> tuple[int | None, str | None]:
     if DAILY_TOKENS_TOTAL and u["total"] + held_total + n > DAILY_TOKENS_TOTAL:
         return None, f"平台今天的总用量已达上限（{DAILY_TOKENS_TOTAL:,} tokens），明天再来"
     _next_res += 1
-    _inflight[_next_res] = (now + UPSTREAM_TIMEOUT + 120, user, n)
+    # Every admitted call finishes (or is aborted) within REQUEST_DEADLINE, and
+    # its handler settles the reservation in a finally; the expiry is only a
+    # backstop and is set well past that, so it can't free a live call's budget.
+    _inflight[_next_res] = (now + REQUEST_DEADLINE + 600, user, n)
     return _next_res, None
 
 
-def _release(res: int | None) -> None:
-    if res is not None:
-        _inflight.pop(res, None)
-
-
-def _estimate(body: dict[str, Any]) -> int:
-    """Worst case for one call: max output + a conservative input estimate
-    (~2 bytes per token; real tokenizers average 3-4 bytes per token)."""
-    raw = len(json.dumps(body, ensure_ascii=False).encode())
-    return int(body.get("max_tokens") or 0) + raw // 2
-
-
-def _add_usage(sid: str, usage: Any) -> None:
-    if not isinstance(usage, dict):
+def _settle(res: int | None, tokens: int) -> None:
+    """Replace a reservation with what was actually used (idempotent)."""
+    if res is None:
         return
-    n = sum(v for k, v in usage.items() if k.endswith("_tokens") and isinstance(v, int))
-    if not n:
+    entry = _inflight.pop(res, None)
+    if entry is None or tokens <= 0:
         return
+    _, user, _ = entry
     u = _usage_today()
-    u["total"] += n
-    user = _owner.get(sid)
+    u["total"] += tokens
     if user:
-        u["users"][user] = u["users"].get(user, 0) + n
+        u["users"][user] = u["users"].get(user, 0) + tokens
     _write_json(DATA_DIR / "usage.json", u)
 
 
-def _stream_usage(line: bytes, usage: dict[str, Any]) -> None:
-    """Fold one SSE line's usage numbers into `usage` (later values win:
-    message_delta reports cumulative totals)."""
-    line = line.strip()
-    if not line.startswith(b"data:"):
-        return
-    try:
-        ev = json.loads(line[5:])
-    except ValueError:
-        return
-    if not isinstance(ev, dict):
-        return
-    u = (ev.get("message") or {}).get("usage") if ev.get("type") == "message_start" \
-        else ev.get("usage")
-    if isinstance(u, dict):
-        usage.update({k: v for k, v in u.items() if isinstance(v, int)})
+def _usage_tokens(usage: Any) -> int:
+    if not isinstance(usage, dict):
+        return 0
+    return sum(v for k, v in usage.items() if k.endswith("_tokens") and isinstance(v, int))
+
+
+def _budget(raw_len: int, body: dict[str, Any]) -> int:
+    """Upper bound for one text-only call: byte-level tokenizers emit at most one
+    token per input byte (real text averages 3-4 bytes per token), plus a little
+    chat-template overhead per message, plus the clamped max_tokens."""
+    msgs = body.get("messages")
+    overhead = 64 + 16 * (len(msgs) if isinstance(msgs, list) else 0)
+    return raw_len + overhead + int(body.get("max_tokens") or 0)
+
+
+MEDIA_TYPES = {"image", "document", "image_url", "input_audio", "file", "video"}
+
+
+def _has_media(obj: Any, depth: int = 0) -> bool:
+    """Any non-text content block (anywhere, including inside tool results)?
+    Their billing isn't proportional to bytes, so they'd break the bound."""
+    if depth > 20:
+        return True
+    if isinstance(obj, dict):
+        if obj.get("type") in MEDIA_TYPES:
+            return True
+        return any(_has_media(v, depth + 1) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_media(v, depth + 1) for v in obj)
+    return False
 
 
 def _cap_response(msg: str) -> JSONResponse:
@@ -217,7 +229,14 @@ async def _emit(sid: str, event: dict[str, Any]) -> dict[str, Any]:
         with f.open("a") as fh:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
     for q in list(_subscribers.get(sid, ())):
-        q.put_nowait(event)
+        try:
+            q.put_nowait(event)
+        except asyncio.QueueFull:
+            # Slow reader: stop feeding it. Its stream ends after draining what's
+            # queued, and the browser reconnects with Last-Event-ID and replays
+            # the rest from the log file, so nothing is lost and memory is bounded.
+            _subscribers.get(sid, set()).discard(q)
+            q.dropped = True  # type: ignore[attr-defined]
     return event
 
 
@@ -261,126 +280,95 @@ async def healthz() -> dict:
 
 
 # ---------------------------------------------------------------- proxy
+def _err(status: int, etype: str, msg: str) -> JSONResponse:
+    return JSONResponse({"type": "error", "error": {"type": etype, "message": f"gateway: {msg}"}},
+                        status_code=status)
+
+
 @app.post("/s/{sid}/v1/messages")
 async def proxy_messages(sid: str, request: Request):
+    """Budget rules that make the daily caps hard limits:
+    - text only, non-streaming (the course needs nothing else), body size capped;
+    - each call reserves an upper bound of its cost before it is sent;
+    - the call is aborted after REQUEST_DEADLINE; if it fails after being sent
+      (timeout, disconnect, unreadable reply) the whole reservation is charged,
+      since the provider may have billed it."""
     _check_sid(sid, request)
+    raw = await request.body()
+    if len(raw) > MAX_REQUEST_BYTES:
+        return _err(413, "request_too_large", f"request body over {MAX_REQUEST_BYTES} bytes")
     try:
-        body = await request.json()
-    except json.JSONDecodeError:
-        raise HTTPException(400, "body must be JSON")
+        body = json.loads(raw)
+    except ValueError:
+        return _err(400, "invalid_request_error", "body must be JSON")
     if not isinstance(body, dict):
-        raise HTTPException(400, "body must be a JSON object")
+        return _err(400, "invalid_request_error", "body must be a JSON object")
+    if body.get("stream"):
+        return _err(400, "invalid_request_error", "streaming is not supported on this platform")
+    if _has_media(body.get("messages")) or _has_media(body.get("system")):
+        return _err(400, "invalid_request_error", "only text content is supported on this platform")
     if MAX_OUTPUT_TOKENS:
         mt = body.get("max_tokens")
         body["max_tokens"] = min(mt, MAX_OUTPUT_TOKENS) if isinstance(mt, int) and mt > 0 \
             else MAX_OUTPUT_TOKENS
-
-    reserved, capped = _reserve(sid, _estimate(body))
-    if capped:
-        await _emit(sid, {"type": "llm_call", "ts": time.time(), "sid": sid, "status": 429,
-                          "requested_model": body.get("model"),
-                          "model": MODEL_OVERRIDE or body.get("model"),
-                          "error": {"message": capped}, "latency_ms": 0,
-                          "request": {"system": body.get("system"), "tools": body.get("tools"),
-                                      "messages": body.get("messages"),
-                                      "max_tokens": body.get("max_tokens")}})
-        return _cap_response(capped)
-
-    try:
-        return await _forward_messages(sid, request, body, reserved)
-    except BaseException:
-        _release(reserved)
-        raise
-
-
-async def _forward_messages(sid: str, request: Request, body: dict[str, Any],
-                            reserved: int | None):
-    """Forward one admitted call. Owns the reservation once it returns a
-    response: streams release it when the stream ends."""
     requested_model = body.get("model")
     if MODEL_OVERRIDE:
         body["model"] = MODEL_OVERRIDE
 
-    url = f"{UPSTREAM_BASE_URL}/v1/messages"
-    headers = _upstream_headers(request)
-    started = time.time()
+    out = json.dumps(body, ensure_ascii=False).encode()
+    budget = _budget(len(out), body)
     base_event = {
-        "type": "llm_call",
-        "ts": started,
-        "sid": sid,
-        "requested_model": requested_model,
-        "model": body.get("model"),
-        "request": {
-            "system": body.get("system"),
-            "tools": body.get("tools"),
-            "messages": body.get("messages"),
-            "max_tokens": body.get("max_tokens"),
-        },
+        "type": "llm_call", "ts": time.time(), "sid": sid,
+        "requested_model": requested_model, "model": body.get("model"),
+        "request": {"system": body.get("system"), "tools": body.get("tools"),
+                    "messages": body.get("messages"), "max_tokens": body.get("max_tokens")},
     }
+    res, capped = _reserve(sid, budget)
+    if capped:
+        await _emit(sid, {**base_event, "status": 429, "error": {"message": capped},
+                          "latency_ms": 0})
+        return _cap_response(capped)
 
-    if body.get("stream"):
-        # Lesson code is non-streaming, but streams must still count toward the
-        # caps: read usage from the SSE events (message_start carries input
-        # tokens, message_delta the running output total) as they pass through.
-        req = _client.build_request("POST", url, headers=headers, json=body)
+    charged = budget                  # if anything goes wrong after sending, assume the worst
+    started = time.time()
+    try:
+        headers = _upstream_headers(request)
+        headers["content-type"] = "application/json"
         try:
-            upstream = await _client.send(req, stream=True)
-        except httpx.HTTPError as exc:
-            _release(reserved)
-            return JSONResponse({"type": "error", "error": {"type": "api_error",
-                                 "message": f"gateway: upstream unreachable: {exc!r}"}},
-                                status_code=502)
+            async with asyncio.timeout(REQUEST_DEADLINE):
+                upstream = await _client.post(f"{UPSTREAM_BASE_URL}/v1/messages",
+                                              headers=headers, content=out)
+        except httpx.ConnectError as exc:     # never reached the provider: nothing billed
+            charged = 0
+            await _emit(sid, {**base_event, "status": 502, "error": repr(exc),
+                              "latency_ms": int((time.time() - started) * 1000)})
+            return _err(502, "api_error", f"upstream unreachable: {exc!r}")
+        except (httpx.HTTPError, TimeoutError) as exc:
+            await _emit(sid, {**base_event, "status": 504, "error": repr(exc),
+                              "charged": budget,
+                              "latency_ms": int((time.time() - started) * 1000)})
+            return _err(504, "api_error", f"upstream call failed or timed out: {exc!r}")
 
-        async def relay():
-            usage: dict[str, Any] = {}
-            buf = b""
-            try:
-                async for chunk in upstream.aiter_raw():
-                    yield chunk
-                    buf += chunk
-                    *lines, buf = buf.split(b"\n")
-                    for line in lines:
-                        _stream_usage(line, usage)
-            finally:
-                await upstream.aclose()
-                _stream_usage(buf, usage)
-                _release(reserved)
-                _add_usage(sid, usage)
-                await _emit(sid, {**base_event, "status": upstream.status_code,
-                                  "streamed": True, "usage": usage or None,
-                                  "latency_ms": int((time.time() - started) * 1000)})
-
-        return StreamingResponse(relay(), status_code=upstream.status_code,
-                                 media_type=upstream.headers.get("content-type"))
-
-    try:
-        upstream = await _client.post(url, headers=headers, json=body)
-    except httpx.HTTPError as exc:
-        _release(reserved)
-        await _emit(sid, {**base_event, "status": 502, "error": repr(exc),
-                          "latency_ms": int((time.time() - started) * 1000)})
-        return JSONResponse({"type": "error", "error": {"type": "api_error",
-                             "message": f"gateway: upstream unreachable: {exc!r}"}},
-                            status_code=502)
-
-    latency = int((time.time() - started) * 1000)
-    try:
-        payload = upstream.json()
-    except json.JSONDecodeError:
-        payload = {"raw": upstream.text[:4000]}
-    await _emit(sid, {
-        **base_event,
-        "status": upstream.status_code,
-        "latency_ms": latency,
-        "response": payload if upstream.status_code < 400 else None,
-        "error": payload if upstream.status_code >= 400 else None,
-        "usage": payload.get("usage") if isinstance(payload, dict) else None,
-    })
-    _release(reserved)
-    if isinstance(payload, dict):
-        _add_usage(sid, payload.get("usage"))
-    return Response(content=upstream.content, status_code=upstream.status_code,
-                    media_type=upstream.headers.get("content-type", "application/json"))
+        latency = int((time.time() - started) * 1000)
+        try:
+            payload = upstream.json()
+        except ValueError:
+            payload = {"raw": upstream.text[:4000]}
+        usage = payload.get("usage") if isinstance(payload, dict) else None
+        if upstream.status_code < 400 and usage is not None:
+            charged = _usage_tokens(usage)
+            if charged > budget:
+                print(f"budget: {sid} used {charged} > reserved {budget}", flush=True)
+        elif upstream.status_code >= 400 and upstream.status_code != 500:
+            charged = _usage_tokens(usage)    # provider rejected the call: bill what it says
+        await _emit(sid, {**base_event, "status": upstream.status_code, "latency_ms": latency,
+                          "response": payload if upstream.status_code < 400 else None,
+                          "error": payload if upstream.status_code >= 400 else None,
+                          "usage": usage})
+        return Response(content=upstream.content, status_code=upstream.status_code,
+                        media_type=upstream.headers.get("content-type", "application/json"))
+    finally:
+        _settle(res, charged)
 
 
 @app.api_route("/s/{sid}/v1/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
@@ -390,17 +378,21 @@ async def proxy_other(sid: str, path: str, request: Request):
     be used beyond what the course requires."""
     _check_sid(sid, request)
     if (request.method, path.strip("/")) not in PASSTHROUGH_ALLOW:
-        return JSONResponse({"type": "error", "error": {"type": "not_found_error",
-                             "message": f"gateway: /v1/{path} is not available here"}},
-                            status_code=404)
+        return _err(404, "not_found_error", f"/v1/{path} is not available here")
+    raw = await request.body()
+    if len(raw) > MAX_REQUEST_BYTES:
+        return _err(413, "request_too_large", f"request body over {MAX_REQUEST_BYTES} bytes")
     res, capped = _reserve(sid, 0)     # count_tokens is free; just honor the caps
-    _release(res)
+    _settle(res, 0)
     if capped:
         return _cap_response(capped)
-    url = f"{UPSTREAM_BASE_URL}/v1/{path}"
-    upstream = await _client.request(request.method, url, headers=_upstream_headers(request),
-                                     content=await request.body(),
-                                     params=request.query_params)
+    try:
+        async with asyncio.timeout(REQUEST_DEADLINE):
+            upstream = await _client.request(request.method, f"{UPSTREAM_BASE_URL}/v1/{path}",
+                                             headers=_upstream_headers(request), content=raw,
+                                             params=request.query_params)
+    except (httpx.HTTPError, TimeoutError) as exc:
+        return _err(502, "api_error", f"upstream call failed: {exc!r}")
     return Response(content=upstream.content, status_code=upstream.status_code,
                     media_type=upstream.headers.get("content-type"))
 
@@ -466,7 +458,8 @@ async def stream_events(sid: str, request: Request, after: int = 0):
     _check_token(request)
     if not SID_RE.match(sid):
         raise HTTPException(400, "bad session id")
-    q: asyncio.Queue = asyncio.Queue()
+    q: asyncio.Queue = asyncio.Queue(maxsize=SUBSCRIBER_QUEUE)
+    q.dropped = False  # type: ignore[attr-defined]
     _subscribers.setdefault(sid, set()).add(q)
 
     async def gen():
@@ -481,6 +474,8 @@ async def stream_events(sid: str, request: Request, after: int = 0):
                             last = ev["seq"]
                             yield f"id: {ev['seq']}\ndata: {line.strip()}\n\n"
             while True:
+                if q.dropped and q.empty():
+                    return                      # client reconnects and replays from file
                 try:
                     ev = await asyncio.wait_for(q.get(), timeout=15)
                 except asyncio.TimeoutError:

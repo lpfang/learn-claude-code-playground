@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import stat
 import threading
@@ -74,6 +75,56 @@ _docker: docker.DockerClient | None = None
 _http: httpx.AsyncClient | None = None
 _ws_count: dict[str, int] = {}
 _stop_reason: dict[str, str] = {}     # sid -> why we killed it (shown in the terminal)
+# Long-lived connections (terminals, event streams) per login, so logging out can
+# cut them immediately; they also re-check the login every LOGIN_RECHECK seconds
+# to catch expiry, password changes and deleted accounts.
+_login_conns: dict[str, set[asyncio.Event]] = {}
+LOGIN_RECHECK = 30
+TTY_QUEUE = 64                        # chunks (<=64KB each) buffered per terminal
+_tty_socks: dict[str, set[socket.socket]] = {}   # sid -> live Docker attach sockets
+
+
+def _hard_close(sock: socket.socket) -> None:
+    """socket.close() is deferred while docker-py's makefile() wrappers still
+    reference the fd, which would leave Docker writing into a connection nobody
+    reads (and block container removal). shutdown() acts on the fd itself."""
+    for fn in (lambda: sock.shutdown(socket.SHUT_RDWR), sock.close):
+        try:
+            fn()
+        except OSError:
+            pass
+
+
+def _detach_all(sid: str) -> None:
+    """Cut every terminal's attach stream for a session (before removing or
+    replacing its container), so a stalled browser can't hold Docker up."""
+    for sock in list(_tty_socks.get(sid, ())):
+        _hard_close(sock)
+
+
+def _watch_login(token: str | None) -> tuple[asyncio.Event, str]:
+    ev, key = asyncio.Event(), _hash_token(token or "")
+    _login_conns.setdefault(key, set()).add(ev)
+    return ev, key
+
+
+def _unwatch_login(ev: asyncio.Event, key: str) -> None:
+    conns = _login_conns.get(key)
+    if conns is not None:
+        conns.discard(ev)
+        if not conns:
+            _login_conns.pop(key, None)
+
+
+async def _until_logged_out(token: str | None, ev: asyncio.Event) -> None:
+    """Returns once the login behind a connection is revoked or expired."""
+    while True:
+        try:
+            await asyncio.wait_for(ev.wait(), LOGIN_RECHECK)
+            return
+        except asyncio.TimeoutError:
+            if not _user_from_cookie(token):
+                return
 # One lifecycle operation per session at a time (launch, close, quota stop), so a
 # close can't land in the middle of a restart and be overwritten by it.
 _sid_locks: dict[str, asyncio.Lock] = {}
@@ -198,6 +249,8 @@ async def logout(request: Request, response: Response):
     if token:
         with closing(db()) as c, c:
             c.execute("DELETE FROM logins WHERE token_hash=?", (_hash_token(token),))
+        for ev in _login_conns.pop(_hash_token(token), set()):
+            ev.set()                         # close this login's terminals and streams
     response.delete_cookie(COOKIE)
     return {"ok": True}
 
@@ -419,6 +472,7 @@ async def _launch(sid: str, chapter: str, user: User, event: dict, failed_status
         if not st or st["status"] != "starting":          # closed while we waited
             raise HTTPException(409, "会话已关闭")
         token = secrets.token_urlsafe(24)
+        _detach_all(sid)                      # the old container is about to be replaced
         try:
             await _gateway("POST", f"/admin/sessions/{sid}",
                            json={"user": user.username, "token": token})
@@ -469,6 +523,7 @@ async def _close(sid: str) -> None:
     the same session; if Docker can't remove the container the run is left as
     it was (and the error raised) so the reaper or the user can retry."""
     async with _lock_for(sid):
+        _detach_all(sid)
         await asyncio.to_thread(_remove_container, sid)
         _set_status(sid, "closed")
         _stop_reason.pop(sid, None)
@@ -498,7 +553,8 @@ async def tty(ws: WebSocket, sid: str):
     if origin and origin.split("://", 1)[-1] != host:
         await ws.close(code=4403)
         return
-    user = _user_from_cookie(ws.cookies.get(COOKIE))
+    token = ws.cookies.get(COOKIE)
+    user = _user_from_cookie(token)
     if not user:
         await ws.close(code=4401)
         return
@@ -536,21 +592,37 @@ async def tty(ws: WebSocket, sid: str):
         dcli.attach_socket, container.id,
         {"stdin": 1, "stdout": 1, "stderr": 1, "stream": 1, "logs": 1})
     raw = sock._sock
+    _tty_socks.setdefault(sid, set()).add(raw)
     loop = asyncio.get_running_loop()
-    out_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+    # Bounded: when the browser can't keep up, the reader thread blocks on put,
+    # stops reading the attach socket, and the backpressure reaches the sandbox
+    # (its writes to the TTY block) instead of piling up in this process.
+    out_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=TTY_QUEUE)
+    stop = threading.Event()
     _ws_count[sid] = _ws_count.get(sid, 0) + 1
     _touch(sid)
+    revoked, login_key = _watch_login(token)
+
+    def put(item: bytes | None) -> bool:
+        fut = asyncio.run_coroutine_threadsafe(out_q.put(item), loop)
+        while not stop.is_set():
+            try:
+                fut.result(timeout=1)
+                return True
+            except TimeoutError:
+                continue
+        fut.cancel()
+        return False
 
     def reader():
         try:
-            while True:
+            while not stop.is_set():
                 data = raw.recv(65536)
-                if not data:
+                if not data or not put(data):
                     break
-                loop.call_soon_threadsafe(out_q.put_nowait, data)
         except OSError:
             pass
-        loop.call_soon_threadsafe(out_q.put_nowait, None)
+        put(None)
 
     threading.Thread(target=reader, daemon=True).start()
 
@@ -587,17 +659,27 @@ async def tty(ws: WebSocket, sid: str):
 
     out_task = asyncio.create_task(pump_out())
     in_task = asyncio.create_task(pump_in())
+    login_task = asyncio.create_task(_until_logged_out(token, revoked))
     try:
-        await asyncio.wait({out_task, in_task}, return_when=asyncio.FIRST_COMPLETED)
-    except WebSocketDisconnect:
+        done, _ = await asyncio.wait({out_task, in_task, login_task},
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if login_task in done:
+            await ws.send_text(json.dumps({"t": "revoked",
+                                           "reason": "已退出登录或登录已过期，终端已断开"}))
+            await ws.close(code=4401)
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
-        for t in (out_task, in_task):
+        stop.set()
+        _unwatch_login(revoked, login_key)
+        for t in (out_task, in_task, login_task):
             t.cancel()
             if t.done() and not t.cancelled():
                 t.exception()  # mark retrieved (disconnects are expected)
+        _hard_close(raw)
+        _tty_socks.get(sid, set()).discard(raw)
         try:
-            raw.close()
+            sock.close()
         except OSError:
             pass
         dcli.close()
@@ -616,14 +698,26 @@ async def run_events(sid: str, request: Request, user: User = Depends(current_us
     if not after.isdigit() or len(after) > 12:
         raise HTTPException(400, "bad event cursor")
     url = f"{GATEWAY_URL}/events/{sid}?after={int(after)}"
+    token = request.cookies.get(COOKIE)
 
     async def relay():
-        async with _http.stream("GET", url, headers={"Authorization": f"Bearer {EVENTS_TOKEN}"},
-                                timeout=httpx.Timeout(None, connect=10)) as r:
-            async for chunk in r.aiter_raw():
-                if await request.is_disconnected():
-                    break
-                yield chunk
+        revoked, key = _watch_login(token)
+        checked = time.time()
+        try:
+            async with _http.stream("GET", url,
+                                    headers={"Authorization": f"Bearer {EVENTS_TOKEN}"},
+                                    timeout=httpx.Timeout(None, connect=10)) as r:
+                # the gateway sends a keepalive every 15s, so this loop wakes often
+                async for chunk in r.aiter_raw():
+                    if await request.is_disconnected() or revoked.is_set():
+                        break
+                    if time.time() - checked > LOGIN_RECHECK:
+                        if not _user_from_cookie(token):
+                            break
+                        checked = time.time()
+                    yield chunk
+        finally:
+            _unwatch_login(revoked, key)
 
     return StreamingResponse(relay(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

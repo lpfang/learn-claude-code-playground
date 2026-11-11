@@ -16,6 +16,7 @@ export function Terminal({ sid, exitText, onReady, onExit }: Props) {
 
   useEffect(() => {
     let disposed = false;
+    let revoked = false;
     let cleanup = () => {};
 
     (async () => {
@@ -55,6 +56,11 @@ export function Terminal({ sid, exitText, onReady, onExit }: Props) {
       ws.onmessage = (m) => {
         if (typeof m.data === "string") {
           const msg = JSON.parse(m.data);
+          if (msg.t === "revoked") {
+            revoked = true;
+            term.write(`\r\n\x1b[33m${msg.reason}\x1b[0m\r\n`);
+            return;
+          }
           if (msg.t === "exit") {
             if (msg.reason) term.write(`\r\n\x1b[33m${msg.reason}\x1b[0m`);
             term.write(`\r\n\x1b[90m[${exitText(msg.code ?? null)}]\x1b[0m\r\n`);
@@ -65,7 +71,7 @@ export function Terminal({ sid, exitText, onReady, onExit }: Props) {
         }
       };
       ws.onclose = (e) => {
-        if (e.code >= 4400) term.write(`\r\n\x1b[31m[connection refused: ${e.code}]\x1b[0m\r\n`);
+        if (e.code >= 4400 && !revoked) term.write(`\r\n\x1b[31m[connection refused: ${e.code}]\x1b[0m\r\n`);
       };
       const sub = term.onData(send);
       const ro = new ResizeObserver(() => resize());
