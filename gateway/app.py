@@ -46,8 +46,14 @@ MAX_REQUEST_BYTES = int(os.environ.get("MAX_REQUEST_BYTES", str(1024 * 1024)))
 # register sessions with {"user": ...}.
 DAILY_TOKENS_PER_USER = int(os.environ.get("DAILY_TOKENS_PER_USER", "2000000"))
 DAILY_TOKENS_TOTAL = int(os.environ.get("DAILY_TOKENS_TOTAL", "6000000"))
-# Verified provider bound for billable input (including cached input) for MODEL_OVERRIDE.
+# Budget input bound, per call: the provider's own count of this request's input
+# tokens (POST /v1/messages/count_tokens; checked to match the billed input in testing),
+# plus a small margin. Only if counting fails, fall back to UPSTREAM_MAX_INPUT_TOKENS,
+# the provider-guaranteed maximum billable input for MODEL_OVERRIDE (its context
+# window, including cached input); 0 = no fallback, the call is refused instead.
 UPSTREAM_MAX_INPUT_TOKENS = int(os.environ.get("UPSTREAM_MAX_INPUT_TOKENS", "0"))
+COUNT_MARGIN = float(os.environ.get("COUNT_MARGIN", "0.02"))   # +2% (+32) over the count
+COUNT_KEYS = ("model", "messages", "system", "tools", "tool_choice", "thinking")
 # Clamp the requested output limit. 0 = don't clamp.
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "16384"))
 # The only non-/messages endpoint sandboxes may reach with the platform key.
@@ -106,9 +112,9 @@ def _reserve(sid: str, n: int) -> tuple[int | None, str | None]:
     global _next_res
     u, user = _usage_today(), _owner.get(sid)
     if DAILY_TOKENS_PER_USER and user and u["users"].get(user, 0) + n > DAILY_TOKENS_PER_USER:
-        return None, "今天的用量已达上限，请明天再来"
+        return None, f"今天的用量已达上限（每人每天 {DAILY_TOKENS_PER_USER:,} tokens），明天再来"
     if DAILY_TOKENS_TOTAL and u["total"] + n > DAILY_TOKENS_TOTAL:
-        return None, "平台今天的总用量已达上限，请明天再来"
+        return None, f"平台今天的总用量已达上限（{DAILY_TOKENS_TOTAL:,} tokens），明天再来"
     if not n:
         return None, None
     _change_usage(u, user, n)
@@ -290,6 +296,24 @@ async def _read_body(request: Request) -> bytes:
     return bytes(buf)
 
 
+async def _input_bound(request: Request, body: dict[str, Any]) -> int | None:
+    """Upper bound on this call's billable input: provider count + margin, or the
+    configured provider maximum if counting fails, or None (refuse)."""
+    try:
+        async with asyncio.timeout(30):
+            r = await _client.post(f"{UPSTREAM_BASE_URL}/v1/messages/count_tokens",
+                                   headers={**_upstream_headers(request),
+                                            "content-type": "application/json"},
+                                   json={k: body[k] for k in COUNT_KEYS if k in body})
+        n = r.json().get("input_tokens") if r.status_code == 200 else None
+        if type(n) is int and n >= 0:
+            return int(n * (1 + COUNT_MARGIN)) + 32
+        print(f"budget: count_tokens -> {r.status_code}", flush=True)
+    except (httpx.HTTPError, TimeoutError, ValueError, AttributeError) as exc:
+        print(f"budget: count_tokens failed: {exc!r}", flush=True)
+    return UPSTREAM_MAX_INPUT_TOKENS or None
+
+
 def _err(status: int, etype: str, msg: str) -> JSONResponse:
     return JSONResponse({"type": "error", "error": {"type": etype, "message": f"gateway: {msg}"}},
                         status_code=status)
@@ -321,8 +345,8 @@ async def proxy_messages(sid: str, request: Request):
     # Body reads await the client; recheck the session before admitting the call.
     _check_sid(sid, request)
     limited = DAILY_TOKENS_PER_USER or DAILY_TOKENS_TOTAL
-    if limited and (not MODEL_OVERRIDE or UPSTREAM_MAX_INPUT_TOKENS <= 0):
-        return _err(503, "api_error", "token caps require a fixed model and verified upstream input limit")
+    if limited and not MODEL_OVERRIDE:
+        return _err(503, "api_error", "token caps require a fixed model (MODEL_OVERRIDE)")
     mt = body.get("max_tokens")
     if type(mt) is not int or mt <= 0:
         if not MAX_OUTPUT_TOKENS:
@@ -334,7 +358,11 @@ async def proxy_messages(sid: str, request: Request):
         body["model"] = MODEL_OVERRIDE
 
     out = json.dumps(body, ensure_ascii=False).encode()
-    budget = UPSTREAM_MAX_INPUT_TOKENS + body["max_tokens"]
+    input_bound = await _input_bound(request, body) if limited else 0
+    if input_bound is None:
+        return _err(503, "api_error", "could not size this request against the daily caps; "
+                                      "try again shortly")
+    budget = input_bound + body["max_tokens"]
     base_event = {
         "type": "llm_call", "ts": time.time(), "sid": sid,
         "requested_model": requested_model, "model": body.get("model"),

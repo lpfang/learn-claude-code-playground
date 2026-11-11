@@ -68,7 +68,7 @@ docker compose --profile sandbox build && docker compose up -d --no-build && doc
 | `RETAIN_DAYS` | 7 | 已关闭的会话，过了这么多天删除工作区、事件记录和会话记录；设为 0 表示一直保留 |
 | `WORKSPACE_MAX_MB` / `WORKSPACE_MAX_FILES` | 200 / 20000 | 每个会话工作区的大小和文件数上限，每 5 秒检查一次，超出就停止沙箱 |
 | `LOGIN_MAX_FAILS` / `LOGIN_LOCK_SECONDS` | 5 / 900 | 同一 IP 或同一用户名连续输错这么多次，就锁定这么多秒 |
-| `DAILY_TOKENS_PER_USER` / `DAILY_TOKENS_TOTAL` | 200 万 / 600 万 | 每人、全平台每天最多用的 tokens，北京时间 0 点重置，设为 0 表示不限。启用额度时必须固定 `MODEL_OVERRIDE`，并把 `UPSTREAM_MAX_INPUT_TOKENS` 设为供应商保证的最大计费输入量（含缓存输入）。网关按该上界加本次最大输出，在发送前把预留额写入账本。预算保证依赖上游遵守这两个界限。网关只接受纯文本、非流式的请求（课程代码不需要别的）。调用超时或中途失败时，按预占量全额计费 |
+| `DAILY_TOKENS_PER_USER` / `DAILY_TOKENS_TOTAL` | 200 万 / 600 万 | 每人、全平台每天最多用的 tokens，北京时间 0 点重置，设为 0 表示不限。启用额度时必须固定 `MODEL_OVERRIDE`。每次调用前，网关先用供应商的 `count_tokens` 算出本次输入（加 2% 余量），再加上最大输出，在发送前把这笔预留写入账本，结算时退回没用掉的部分。计数失败时改为预留 `UPSTREAM_MAX_INPUT_TOKENS`（供应商保证的最大计费输入量，即上下文窗口，含缓存输入；没配置就拒绝这次调用）。预算保证依赖上游的计数与计费一致，并遵守输出上限。网关只接受纯文本、非流式的请求（课程代码不需要别的）。调用超时或中途失败时，按预占量全额计费 |
 | `MAX_OUTPUT_TOKENS` | 16384 | 单次调用的 `max_tokens` 上限。用量上限在每次调用前检查，单次调用最多超出这么多 |
 | `REQUEST_DEADLINE` / `MAX_REQUEST_BYTES` | 300 / 1MB | 单次模型调用的总时限和请求体上限 |
 | `COOKIE_SECURE` | 0 | 用 HTTPS 访问时设为 1 |
