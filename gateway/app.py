@@ -167,7 +167,10 @@ def _has_media(obj: Any, depth: int = 0) -> bool:
     if depth > 20:
         return True
     if isinstance(obj, dict):
-        if obj.get("type") in MEDIA_TYPES:
+        t = obj.get("type")
+        if t is not None and not isinstance(t, str):
+            return True                      # malformed block type: refuse, don't crash
+        if t in MEDIA_TYPES:
             return True
         return any(_has_media(v, depth + 1) for v in obj.values())
     if isinstance(obj, list):
@@ -280,6 +283,30 @@ async def healthz() -> dict:
 
 
 # ---------------------------------------------------------------- proxy
+class _TooLarge(Exception):
+    pass
+
+
+async def _read_body(request: Request) -> bytes:
+    """Read the body in chunks and stop as soon as it passes MAX_REQUEST_BYTES,
+    so an oversized request never sits in memory in full."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
+        raise _TooLarge
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk
+        if len(buf) > MAX_REQUEST_BYTES:
+            raise _TooLarge
+    return bytes(buf)
+
+
+def _valid_usage(usage: Any) -> bool:
+    """A usage object we can bill from: integer input and output counts."""
+    return isinstance(usage, dict) and all(
+        isinstance(usage.get(k), int) and usage[k] >= 0 for k in ("input_tokens", "output_tokens"))
+
+
 def _err(status: int, etype: str, msg: str) -> JSONResponse:
     return JSONResponse({"type": "error", "error": {"type": etype, "message": f"gateway: {msg}"}},
                         status_code=status)
@@ -294,8 +321,9 @@ async def proxy_messages(sid: str, request: Request):
       (timeout, disconnect, unreadable reply) the whole reservation is charged,
       since the provider may have billed it."""
     _check_sid(sid, request)
-    raw = await request.body()
-    if len(raw) > MAX_REQUEST_BYTES:
+    try:
+        raw = await _read_body(request)
+    except _TooLarge:
         return _err(413, "request_too_large", f"request body over {MAX_REQUEST_BYTES} bytes")
     try:
         body = json.loads(raw)
@@ -355,12 +383,18 @@ async def proxy_messages(sid: str, request: Request):
         except ValueError:
             payload = {"raw": upstream.text[:4000]}
         usage = payload.get("usage") if isinstance(payload, dict) else None
-        if upstream.status_code < 400 and usage is not None:
+        if upstream.status_code < 400 and _valid_usage(usage):
             charged = _usage_tokens(usage)
             if charged > budget:
                 print(f"budget: {sid} used {charged} > reserved {budget}", flush=True)
         elif upstream.status_code >= 400 and upstream.status_code != 500:
-            charged = _usage_tokens(usage)    # provider rejected the call: bill what it says
+            # provider rejected the call: bill what it reports (usually nothing)
+            charged = _usage_tokens(usage) if _valid_usage(usage) else 0
+        else:
+            # a reply without usable usage data (or a 500): we can't know what
+            # was billed, so the full reservation stays charged
+            print(f"budget: {sid} status {upstream.status_code} without usable usage; "
+                  f"charged {budget}", flush=True)
         await _emit(sid, {**base_event, "status": upstream.status_code, "latency_ms": latency,
                           "response": payload if upstream.status_code < 400 else None,
                           "error": payload if upstream.status_code >= 400 else None,
@@ -379,8 +413,9 @@ async def proxy_other(sid: str, path: str, request: Request):
     _check_sid(sid, request)
     if (request.method, path.strip("/")) not in PASSTHROUGH_ALLOW:
         return _err(404, "not_found_error", f"/v1/{path} is not available here")
-    raw = await request.body()
-    if len(raw) > MAX_REQUEST_BYTES:
+    try:
+        raw = await _read_body(request)
+    except _TooLarge:
         return _err(413, "request_too_large", f"request body over {MAX_REQUEST_BYTES} bytes")
     res, capped = _reserve(sid, 0)     # count_tokens is free; just honor the caps
     _settle(res, 0)
