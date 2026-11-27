@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import type { Block, GatewayEvent, LlmCall, Message, Tool } from "./api";
 
 const isCall = (e: GatewayEvent): e is LlmCall => e.type === "llm_call";
@@ -113,19 +113,27 @@ function buildTurns(calls: LlmCall[]): Turn[] {
   return turns;
 }
 
-function TokenChart({ calls }: { calls: LlmCall[] }) {
+function TokenChart({ calls, selected, onSelect }: { calls: LlmCall[]; selected?: number; onSelect: (seq: number) => void }) {
   if (calls.length === 0) return null;
   const vals = calls.map((c) => c.usage?.input_tokens || 0);
   const max = Math.max(...vals, 1);
-  const w = 100 / calls.length;
   return (
-    <div className="chart" title="每次调用的 input tokens（≈ 当时上下文大小）">
-      <svg viewBox="0 0 100 30" preserveAspectRatio="none">
-        {vals.map((v, i) => (
-          <rect key={i} x={i * w + w * 0.1} width={w * 0.8} y={30 - (v / max) * 28} height={(v / max) * 28} />
-        ))}
-      </svg>
-      <div className="muted small">input tokens 每轮变化 · 峰值 {max.toLocaleString()}</div>
+    <div className="chart">
+      <div className="token-bars" role="list" aria-label="每次模型调用的输入 token 数">
+        {calls.map((call, i) => {
+          const value = call.usage?.input_tokens;
+          return (
+            <button type="button" className="token-bar-item" key={call.seq} aria-pressed={selected === call.seq} aria-label={`选择第 ${i + 1} 次调用`} onClick={() => onSelect(call.seq)}>
+              <span className="token-bar-value">{value == null ? "未知" : value.toLocaleString()}</span>
+              <div className="token-bar-track">
+                <div className="token-bar" style={{ height: `${((value ?? 0) / max) * 100}%` }} />
+              </div>
+              <span className="muted small">第 {i + 1} 次</span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="muted small">输入 tokens · 峰值 {max.toLocaleString()}</div>
     </div>
   );
 }
@@ -152,7 +160,8 @@ function ContextPanel({ call }: { call: LlmCall }) {
   );
 }
 
-function TurnCard({ t, raw }: { t: Turn; raw: boolean }) {
+function TurnCard({ t }: { t: Turn }) {
+  const [showJson, setShowJson] = useState(false);
   const { call } = t;
   const resp = call.response;
   return (
@@ -166,8 +175,18 @@ function TurnCard({ t, raw }: { t: Turn; raw: boolean }) {
         {t.toolsChanged && <span className="badge info">工具列表变了</span>}
         {t.systemChanged && <span className="badge info">system 变了</span>}
         {t.rewritten && <span className="badge warn">历史被重写（压缩？）</span>}
+        <span className="grow" />
+        <button
+          type="button"
+          className="small"
+          aria-pressed={showJson}
+          aria-label={`第 ${t.index + 1} 次调用的 JSON`}
+          onClick={() => setShowJson((shown) => !shown)}
+        >
+          {showJson ? "返回" : "json"}
+        </button>
       </div>
-      {raw ? (
+      {showJson ? (
         <pre className="raw">{JSON.stringify(call, null, 2)}</pre>
       ) : (
         <>
@@ -186,27 +205,15 @@ function TurnCard({ t, raw }: { t: Turn; raw: boolean }) {
 }
 
 export function Inspector({ events }: { events: GatewayEvent[] }) {
-  const [raw, setRaw] = useState(false);
-  const [follow, setFollow] = useState(true);
-  const bodyRef = useRef<HTMLDivElement>(null);
   const calls = useMemo(() => events.filter(isCall), [events]);
   const turns = useMemo(() => buildTurns(calls), [calls]);
   const totals = useMemo(
     () => calls.reduce((a, c) => ({ i: a.i + (c.usage?.input_tokens || 0), o: a.o + (c.usage?.output_tokens || 0) }), { i: 0, o: 0 }),
     [calls],
   );
+  const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
+  const selected = turns.find((t) => t.call.seq === selectedSeq) ?? turns[0];
   const latest = calls[calls.length - 1];
-
-  useEffect(() => {
-    if (follow && bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
-  }, [turns.length, follow]);
-
-  // interleave lifecycle markers with turns, in seq order
-  const items = events
-    .filter((e) => e.type !== "llm_call")
-    .map((e) => ({ seq: e.seq, node: <div key={`e${e.seq}`} className="marker">— {e.type === "run_start" ? "会话开始" : e.type === "run_restart" ? "进程重启" : e.type === "run_end" ? "会话结束" : e.type} —</div> }))
-    .concat(turns.map((t) => ({ seq: t.call.seq, node: <TurnCard key={t.call.seq} t={t} raw={raw} /> })))
-    .sort((a, b) => a.seq - b.seq);
 
   return (
     <div className="inspector">
@@ -216,13 +223,20 @@ export function Inspector({ events }: { events: GatewayEvent[] }) {
           {calls.length} 次模型调用 · 累计 in {totals.i.toLocaleString()} / out {totals.o.toLocaleString()} tokens{latest ? ` · ${latest.model}` : ""}
         </span>
         <span className="grow" />
-        <label className="small"><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> 跟随</label>
-        <label className="small"><input type="checkbox" checked={raw} onChange={(e) => setRaw(e.target.checked)} /> 原始 JSON</label>
       </div>
-      <TokenChart calls={calls} />
-      {latest && <ContextPanel call={latest} />}
-      <div className="inspector-body" ref={bodyRef}>
-        {items.map((x) => x.node)}
+      <TokenChart calls={calls} selected={selected?.call.seq} onSelect={setSelectedSeq} />
+      {turns.length > 0 && (
+        <div className="call-tabs" role="group" aria-label="选择模型调用">
+          {turns.map((t) => (
+            <button type="button" key={t.call.seq} aria-pressed={selected?.call.seq === t.call.seq} onClick={() => setSelectedSeq(t.call.seq)}>
+              第 {t.index + 1} 次
+            </button>
+          ))}
+        </div>
+      )}
+      {selected && <ContextPanel key={selected.call.seq} call={selected.call} />}
+      <div className="inspector-body" key={selected?.call.seq}>
+        {selected && <TurnCard key={selected.call.seq} t={selected} />}
         {calls.length === 0 && <div className="muted pad">在左侧终端输入一个任务，模型调用会实时出现在这里。</div>}
       </div>
     </div>

@@ -64,14 +64,17 @@
 .lcc-root .observe ul { margin: 6px 0 2px; padding-left: 20px; line-height: 1.7; }
 .lcc-root .inspector { flex: 1; min-height: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; }
 .lcc-root .chart { padding: 6px 12px 4px; border-bottom: 1px solid var(--line); }
-.lcc-root .chart svg { width: 100%; height: 36px; display: block; }
-.lcc-root .chart rect { fill: var(--accent); opacity: .75; }
+.lcc-root .token-bars { display: flex; gap: 12px; overflow-x: auto; padding: 4px 0 6px; }
+.lcc-root button.token-bar-item { flex: 1 0 76px; border-color: transparent; padding: 4px; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.lcc-root .token-bar-value { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lcc-root .token-bar-track { width: 80%; height: 36px; display: flex; align-items: flex-end; }
+.lcc-root .token-bar { width: 100%; background: var(--accent); opacity: .75; }
 .lcc-root .ctx { padding: 6px 12px; border-bottom: 1px solid var(--line); max-height: 40%; overflow: auto; }
 .lcc-root .ctx summary { cursor: pointer; font-size: 13px; }
 .lcc-root .ctx h5 { margin: 10px 0 4px; }
 .lcc-root .ctx pre { white-space: pre-wrap; font-size: 12px; background: var(--bg); padding: 8px; border-radius: 6px; margin: 0; }
 .lcc-root .tool-def { margin: 4px 0; }
-.lcc-root .inspector-body { overflow: auto; flex: 1; padding: 10px 12px; }
+.lcc-root .inspector-body { min-height: 600px; padding: 10px 12px; }
 .lcc-root .marker { text-align: center; color: var(--muted); font-size: 12px; margin: 10px 0; }
 .lcc-root .turn { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 12px; overflow: hidden; }
 .lcc-root .turn-head { display: flex; gap: 10px; align-items: center; padding: 8px 10px; background: var(--bg); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
@@ -82,7 +85,7 @@
 .lcc-root .section-label { font-size: 11px; color: var(--muted); padding: 8px 10px 2px; letter-spacing: .02em; }
 .lcc-root .blk { margin: 4px 10px; border-radius: 6px; padding: 6px 8px; border: 1px solid var(--line); position: relative; }
 .lcc-root .blk .tag { font-size: 10.5px; font-family: var(--mono); color: var(--muted); }
-.lcc-root .blk pre { margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; max-height: 360px; overflow: auto; }
+.lcc-root .blk pre { margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; overflow-x: auto; }
 .lcc-root .blk .body { white-space: pre-wrap; margin-top: 2px; }
 .lcc-root .blk.text.user { background: var(--blue-soft); border-color: var(--line); }
 .lcc-root .blk.text.assistant { background: var(--panel); }
@@ -96,13 +99,16 @@
 .lcc-root .loop-end, .lcc-root .loop-cont { font-size: 12px; margin: 6px 10px 10px; padding: 5px 8px; border-radius: 6px; }
 .lcc-root .loop-end { background: var(--bg); color: var(--muted); }
 .lcc-root .loop-cont { background: var(--accent-soft); color: var(--accent); }
-.lcc-root pre.raw { margin: 0; padding: 10px; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; max-height: 600px; overflow: auto; }
+.lcc-root pre.raw { margin: 0; padding: 10px; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; overflow-x: auto; }
 .lcc-root .run-grid { height: auto; padding: 0; grid-template-columns: 1fr; }
 .lcc-root .run-left .term { height: 380px; flex: none; }
 .lcc-root .files { height: 220px; flex: none; }
-.lcc-root .inspector { max-height: 80vh; }
+.lcc-root .inspector { flex: none; }
 @container lccroot (min-width: 1100px) {
   .lcc-root .run-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 }
 .lcc-root { container: lccroot / inline-size; }
 .lcc-root .observe ul, .lcc-root .card ul { list-style: disc; }
+
+.lcc-root .call-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); max-height: 140px; overflow-y: auto; }
+.lcc-root .call-tabs button[aria-pressed="true"], .lcc-root .token-bar-item[aria-pressed="true"] { border-color: var(--accent); background: var(--amber-soft); }
