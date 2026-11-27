@@ -234,8 +234,8 @@ export function Inspector({ events }: { events: GatewayEvent[] }) {
           ))}
         </div>
       )}
-      {selected && <ContextPanel key={selected.call.seq} call={selected.call} />}
-      <div className="inspector-body" key={selected?.call.seq}>
+      {selected && <ContextPanel key={`context-${selected.call.seq}`} call={selected.call} />}
+      <div className="inspector-body" key={`body-${selected?.call.seq ?? "empty"}`}>
         {selected && <TurnCard key={selected.call.seq} t={selected} />}
         {calls.length === 0 && <div className="muted pad">在左侧终端输入一个任务，模型调用会实时出现在这里。</div>}
       </div>
