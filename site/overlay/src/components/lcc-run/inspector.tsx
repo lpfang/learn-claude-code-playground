@@ -75,20 +75,39 @@ function BlockView({ b, role }: { b: Block; role: string }) {
   );
 }
 
+type AgentRole = "main" | "sub" | "unknown";
+
+function agentRole(call: LlmCall, chapter: string): AgentRole {
+  // s06 gives task only to the parent; other chapters have different tool sets.
+  if (chapter !== "s06") return "main";
+  const tools = call.request.tools;
+  if (!Array.isArray(tools) || tools.length === 0) return "unknown";
+  return tools.some((tool) => tool.name === "task") ? "main" : "sub";
+}
+
+const AGENT_LABEL: Record<AgentRole, string> = {
+  main: "主 Agent",
+  sub: "子 Agent",
+  unknown: "未识别",
+};
+
 interface Turn {
   call: LlmCall;
   index: number;
+  agent: AgentRole;
   added: Message[]; // messages the harness appended since the previous call
   rewritten: boolean; // history was shortened/rewritten (e.g. compaction)
   toolsChanged: boolean;
   systemChanged: boolean;
 }
 
-function buildTurns(calls: LlmCall[]): Turn[] {
+function buildTurns(calls: LlmCall[], chapter: string): Turn[] {
   const turns: Turn[] = [];
-  let prev: LlmCall | null = null;
+  const previous = new Map<AgentRole, LlmCall>();
   calls.forEach((call, index) => {
     const msgs = call.request.messages || [];
+    const agent = agentRole(call, chapter);
+    const prev = agent === "sub" && msgs.length === 1 ? null : previous.get(agent) ?? null;
     let added = msgs;
     let rewritten = false;
     if (prev) {
@@ -103,32 +122,35 @@ function buildTurns(calls: LlmCall[]): Turn[] {
     turns.push({
       call,
       index,
+      agent,
       added,
       rewritten,
       toolsChanged: !!prev && toolNames(prev) !== toolNames(call),
       systemChanged: !!prev && systemText(prev.request.system) !== systemText(call.request.system),
     });
-    prev = call;
+    previous.set(agent, call);
   });
   return turns;
 }
 
-function TokenChart({ calls, selected, onSelect }: { calls: LlmCall[]; selected?: number; onSelect: (seq: number) => void }) {
+function TokenChart({ calls, chapter, selected, onSelect }: { calls: LlmCall[]; chapter: string; selected?: number; onSelect: (seq: number) => void }) {
   if (calls.length === 0) return null;
   const vals = calls.map((c) => c.usage?.input_tokens || 0);
   const max = Math.max(...vals, 1);
   return (
     <div className="chart">
-      <div className="token-bars" role="list" aria-label="每次模型调用的输入 token 数">
+      <div className="token-bars" role="group" aria-label="选择模型调用，数值为输入 token 数">
         {calls.map((call, i) => {
           const value = call.usage?.input_tokens;
+          const agent = agentRole(call, chapter);
           return (
-            <button type="button" className="token-bar-item" key={call.seq} aria-pressed={selected === call.seq} aria-label={`选择第 ${i + 1} 次调用`} onClick={() => onSelect(call.seq)}>
+            <button type="button" className={`token-bar-item agent-${agent}`} key={call.seq} aria-pressed={selected === call.seq} aria-label={`选择第 ${i + 1} 次调用，${AGENT_LABEL[agent]}`} onClick={() => onSelect(call.seq)}>
               <span className="token-bar-value">{value == null ? "未知" : value.toLocaleString()}</span>
               <div className="token-bar-track">
                 <div className="token-bar" style={{ height: `${((value ?? 0) / max) * 100}%` }} />
               </div>
               <span className="muted small">第 {i + 1} 次</span>
+              {chapter === "s06" && <span className={`agent-label agent-${agent}`}>{AGENT_LABEL[agent]}</span>}
             </button>
           );
         })}
@@ -165,9 +187,10 @@ function TurnCard({ t }: { t: Turn }) {
   const { call } = t;
   const resp = call.response;
   return (
-    <div className="turn">
+    <div className={`turn agent-${t.agent}`}>
       <div className="turn-head">
         <strong>第 {t.index + 1} 次调用</strong>
+        <span className={`agent-label agent-${t.agent}`}>{AGENT_LABEL[t.agent]}</span>
         <span className="muted small">
           messages={call.request.messages.length} · in {call.usage?.input_tokens ?? "?"} / out {call.usage?.output_tokens ?? "?"} tokens · {(call.latency_ms / 1000).toFixed(1)}s
         </span>
@@ -204,9 +227,17 @@ function TurnCard({ t }: { t: Turn }) {
   );
 }
 
-export function Inspector({ events }: { events: GatewayEvent[] }) {
-  const calls = useMemo(() => events.filter(isCall), [events]);
-  const turns = useMemo(() => buildTurns(calls), [calls]);
+export function Inspector({ events, chapter }: { events: GatewayEvent[]; chapter: string }) {
+  const calls = useMemo(() => {
+    const startSeq = events.reduce(
+      (latest, event) => event.type === "run_start" || event.type === "run_restart"
+        ? Math.max(latest, event.seq)
+        : latest,
+      -1,
+    );
+    return events.filter(isCall).filter((call) => call.seq > startSeq);
+  }, [events]);
+  const turns = useMemo(() => buildTurns(calls, chapter), [calls, chapter]);
   const totals = useMemo(
     () => calls.reduce((a, c) => ({ i: a.i + (c.usage?.input_tokens || 0), o: a.o + (c.usage?.output_tokens || 0) }), { i: 0, o: 0 }),
     [calls],
@@ -224,16 +255,7 @@ export function Inspector({ events }: { events: GatewayEvent[] }) {
         </span>
         <span className="grow" />
       </div>
-      <TokenChart calls={calls} selected={selected?.call.seq} onSelect={setSelectedSeq} />
-      {turns.length > 0 && (
-        <div className="call-tabs" role="group" aria-label="选择模型调用">
-          {turns.map((t) => (
-            <button type="button" key={t.call.seq} aria-pressed={selected?.call.seq === t.call.seq} onClick={() => setSelectedSeq(t.call.seq)}>
-              第 {t.index + 1} 次
-            </button>
-          ))}
-        </div>
-      )}
+      <TokenChart calls={calls} chapter={chapter} selected={selected?.call.seq} onSelect={setSelectedSeq} />
       {selected && <ContextPanel key={`context-${selected.call.seq}`} call={selected.call} />}
       <div className="inspector-body" key={`body-${selected?.call.seq ?? "empty"}`}>
         {selected && <TurnCard key={selected.call.seq} t={selected} />}

@@ -46,3 +46,16 @@ s05:
     - 模型先调用 todo_write 列计划，再逐项执行并更新状态
     - 检查器里 todo_write 的参数就是计划本身
     - 多步任务中计划如何防止漏项
+s06:
+  verified: true
+  prompts:
+    - 使用 task 子 Agent 创建 string_tools.py，实现 slugify(text)：英文转小写，连续空格和下划线变成单个连字符，去掉首尾连字符。子 Agent 返回后，由主 Agent 编写 test_string_tools.py，测试 Hello World、hello__world 和空字符串，并运行 pytest。
+    - 使用 task 子 Agent 阅读 /course/s06_subagent/code.py，查清父子 Agent 的工具列表有什么区别、是否共享工作目录、父 Agent 会收到哪些输出，然后由主 Agent 用中文总结。
+    - 用两次 task 子任务分别创建 math_tools.py（实现 add(a,b)）和 text_tools.py（实现 reverse_text(text)）。每个子任务只负责自己的文件，最后由主 Agent 编写 test_tools.py，验证 add(2,3)==5 和 reverse_text('abc')=='cba'，并运行 pytest。
+  observe:
+    - 父 Agent 使用 task 工具委派子任务；终端显示 [Subagent started]、[sub] 工具输出和 [Subagent done]
+    - 子 Agent 使用新的 messages 列表，只包含自己的任务；父子 Agent 共享 /workspace，能看到彼此创建的文件
+    - 检查器中，父 Agent 的工具列表包含 task，子 Agent 只有基础工具，不能再次委派
+    - 子 Agent 的中间工具记录留在自己的上下文；父 Agent 收到 task 的最终文本，再继续验证结果
+    - 阅读 /course 下的源码可能出现工作区外访问确认；确认路径正确后，在终端输入 y 并回车，拒绝则输入 n
+    - 多个 task 子任务按课程代码依次执行；这是上下文隔离与委派示例，不代表并行执行

@@ -264,7 +264,7 @@ export function RunTab({ version }: { version: string }) {
               <ul>{meta.observe.map((o) => <li key={o}>{o}</li>)}</ul>
             </details>
           )}
-          <Inspector events={events} />
+          <Inspector events={events} chapter={version} />
         </section>
       </div>
     );

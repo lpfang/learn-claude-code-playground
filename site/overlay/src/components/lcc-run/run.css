@@ -64,10 +64,10 @@
 .lcc-root .observe ul { margin: 6px 0 2px; padding-left: 20px; line-height: 1.7; }
 .lcc-root .inspector { flex: 1; min-height: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; }
 .lcc-root .chart { padding: 6px 12px 4px; border-bottom: 1px solid var(--line); }
-.lcc-root .token-bars { display: flex; gap: 12px; overflow-x: auto; padding: 4px 0 6px; }
-.lcc-root button.token-bar-item { flex: 1 0 76px; border-color: transparent; padding: 4px; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.lcc-root .token-bars { display: grid; grid-template-columns: repeat(auto-fill, minmax(max(72px, calc((100% - 72px) / 10)), 1fr)); gap: 8px; padding: 4px 0 6px; }
+.lcc-root button.token-bar-item { min-width: 0; border-color: transparent; padding: 4px; display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .lcc-root .token-bar-value { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.lcc-root .token-bar-track { width: 80%; height: 36px; display: flex; align-items: flex-end; }
+.lcc-root .token-bar-track { width: 80%; height: 24px; display: flex; align-items: flex-end; }
 .lcc-root .token-bar { width: 100%; background: var(--accent); opacity: .75; }
 .lcc-root .ctx { padding: 6px 12px; border-bottom: 1px solid var(--line); max-height: 40%; overflow: auto; }
 .lcc-root .ctx summary { cursor: pointer; font-size: 13px; }
@@ -110,5 +110,13 @@
 .lcc-root { container: lccroot / inline-size; }
 .lcc-root .observe ul, .lcc-root .card ul { list-style: disc; }
 
-.lcc-root .call-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); max-height: 140px; overflow-y: auto; }
-.lcc-root .call-tabs button[aria-pressed="true"], .lcc-root .token-bar-item[aria-pressed="true"] { border-color: var(--accent); background: var(--amber-soft); }
+.lcc-root .token-bar-item[aria-pressed="true"] { border-color: var(--accent); background: var(--amber-soft); }
+
+/* s06 agent roles: text labels accompany colors in light and dark themes. */
+.lcc-root .agent-main { --agent-color: var(--accent); --agent-bg: var(--accent-soft); }
+.lcc-root .agent-sub { --agent-color: var(--blue); --agent-bg: var(--blue-soft); }
+.lcc-root .agent-unknown { --agent-color: var(--muted); --agent-bg: var(--bg); }
+.lcc-root .token-bar-item .token-bar { background: var(--agent-color); }
+.lcc-root .token-bar-item[aria-pressed="true"] { border-color: var(--agent-color); background: var(--agent-bg); }
+.lcc-root .agent-label { color: var(--agent-color); background: var(--agent-bg); border-radius: 4px; padding: 1px 5px; font-size: 11px; white-space: nowrap; }
+.lcc-root .turn { border-left: 3px solid var(--agent-color); }
