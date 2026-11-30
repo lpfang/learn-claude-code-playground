@@ -117,3 +117,19 @@ s10:
     - 运行前三个示例后点击“重启进程”，再运行第四个示例，确认对话清空后仍能读回任务 ID、状态和依赖并继续工作
     - 本实验使用“重启进程”保留工作区；结束会话后新建会话是空白环境，不会继承旧会话的 .tasks
     - 任务记录是待办图，不是后台执行器；本章由当前 Agent 调用工具推进，不代表多个任务自动并行运行
+s11:
+  verified: true
+  prompts:
+  - 请用 bash 工具执行 python3 -c "import time; from pathlib import Path; time.sleep(4); Path('bg_result.txt').write_text('BACKGROUND_OK'); print('BACKGROUND_OK')"，显式设置 run_in_background=true。启动后独立用 write_file 创建 foreground.txt，内容为 FOREGROUND_OK，再列出当前目录的 txt 文件。不要用前台 sleep 等待后台命令；若结果尚未通知，先返回提示符。
+  - 请处理已完成后台任务的通知，报告它的 task_id、status 和输出，并读取 bg_result.txt 核对结果。不要重新启动该后台任务。
+  - 请再启动一个独立的后台 Bash 命令：python3 -c "import sys; print('EXPECTED_FAILURE'); sys.exit(3)"，显式设置 run_in_background=true。这是故意失败的实验，不要修复或重试；若通知尚未到达就先返回。
+  - 请处理刚才故意失败任务的完成通知，报告 task_id、status、退出码和输出。不要重新运行该命令，也不要修改代码来掩盖失败。
+  observe:
+  - 按顺序运行示例；只有 bash 工具的 run_in_background 显式为 true 时才启动后台任务，终端会显示 [background] started 和 bg_ 开头的任务 ID
+  - 启动工具会立即返回任务 ID，后台 Bash 与前台文件操作可以重叠执行；仅将互不依赖的命令放到后台
+  - 结果在 Agent 下一轮循环开始时收集；如果已回到输入提示符，请稍等后发送第二或第四个示例，不会在空闲时自动唤醒模型
+  - 检查器中，启动的 tool_result 是任务 ID；完成结果通过 user 消息中的 <task_notification> 注入，包含 task_id、status、command 和 summary
+  - 成功任务状态为 completed，失败任务为 failed；故意失败示例应保留退出码 3 和 EXPECTED_FAILURE，不应被自动重试或修复
+  - 通知只收集一次；summary 最多包含 500 个字符，不代表完整输出，大结果应由命令写入文件再读取
+  - 可在独立 Shell 中查看 bg_result.txt 和 foreground.txt，确认后台任务与 Agent 共享 /workspace；Shell 自己执行的命令不会进入检查器
+  - 后台任务状态保存在当前进程内存中，重启会终止后台命令并清空任务记录；工作区文件仍保留，这与 s10 的磁盘任务图不同
