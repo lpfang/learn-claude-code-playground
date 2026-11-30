@@ -59,3 +59,61 @@ s06:
     - 子 Agent 的中间工具记录留在自己的上下文；父 Agent 收到 task 的最终文本，再继续验证结果
     - 阅读 /course 下的源码可能出现工作区外访问确认；确认路径正确后，在终端输入 y 并回车，拒绝则输入 n
     - 多个 task 子任务按课程代码依次执行；这是上下文隔离与委派示例，不代表并行执行
+s07:
+  verified: true
+  prompts:
+    - 根据 system prompt 中的技能目录，列出当前可用技能的名称，并用中文各用一句话说明用途。这一步只看目录，不调用 load_skill。
+    - "先创建 prices.py，内容为 def total(prices): return sum(prices[:-1])。选择并加载适用的代码审查技能，审查并修复函数。创建 test_prices.py，验证 total([2,3])==5、total([])==0、total([7])==7，并运行 pytest。只审查这些示例文件，不安装额外依赖。"
+    - 实际调用 load_skill，尝试加载 does-not-exist-demo 技能。读到错误后，使用错误信息列出的技能名改为加载 code-review，最后用中文说明如何处理不存在的技能。不要创建新技能，也不要修改 skills 目录。
+  observe:
+    - 初始 system prompt 只包含技能名称和简短说明；技能正文尚未加载
+    - 观察模型何时调用 load_skill，以及它传入的技能名；工具返回对应 SKILL.md 的完整内容
+    - 完整技能通过 tool_result 进入对话，后续调用的 messages 中可以看到它；不是把正文追加到 system prompt
+    - 加载技能后，观察模型是否依据审查清单发现 prices[:-1] 漏算最后一项，并实际运行测试
+    - 不存在的技能会返回 Unknown skill 和可用名称，模型可纠正名称继续执行，进程不会因此退出
+    - skills 是只读课程技能目录；本章演示启动时扫描目录和按需加载，不需要安装新技能
+s08:
+  verified: true
+  prompts:
+    - 用 bash 运行短 Python 脚本创建 big_output.txt，写入 6000 行，每行为 record-加四位数字序号，最后追加 END-6000。必须用 read_file 完整读取文件，不使用 limit。告诉我总行数和末尾标记，并列出 .task_outputs/tool-results 中保存的完整输出，不要重复大段原文。
+    - 记住测试代号 BLUE-ORBIT-42，并创建 checkpoint.txt 保存它。实际调用 compact 工具一次，压缩完成后不要再次压缩，只读取 checkpoint.txt 核对代号，用中文说明完成情况和历史存档位置。
+    - 用 bash 创建 report_1.txt 至 report_6.txt，每个约 12000 个字符，末尾分别为 END-1 至 END-6。随后分六轮使用 read_file 读取，每轮只读一个，全部读完后汇总末尾标记。观察较早的工具结果是否变成磁盘引用，避免重复整份内容。
+  observe:
+    - 大输出会转存到 .task_outputs/tool-results，后续请求只携带预览和 Full output 路径；可在工作区查看完整文件
+    - micro_compact 会精简较早且已被模型读取的工具结果，保留最近三条已读取结果；实际处理时机受上下文阈值影响
+    - 手动 compact 会先保存 .transcripts/transcript_*.jsonl，再额外调用模型生成摘要
+    - 压缩后的 messages 包含 Current user request、Conversation summary 和历史文件路径，观察模型能否继续核对测试代号
+    - 上下文按 JSON 字符数估算，超过 50000 才尝试进一步精简或自动摘要；不是达到 50000 tokens 就压缩
+    - 调用次数和累计 tokens 包含生成摘要的模型调用；工具输出精简可能使输入用量下降，但不会每次都下降
+s09:
+  verified: true
+  prompts:
+    - I prefer tabs for indentation in Python code. Remember this long-term preference. Do not manually write memory files with tools; let the built-in memory extraction save it.
+    - I avoid coffee and prefer herbal tea. Remember this long-term drink preference. Do not manually write memory files with tools; let the built-in extraction save it.
+    - What indentation style do I prefer for Python code? Answer in Chinese. Do not read memory files manually; use recalled background information.
+    - For this session only, do not create files. This is a temporary task instruction, not a permanent preference. Just acknowledge.
+  observe:
+    - 按顺序运行前两个示例，记录两条无关的长期偏好；等终端再次显示 s09 提示符后，查看 .memory 中的记录和 MEMORY.md 索引
+    - 再点击“重启进程”，保留当前会话工作区并清空内存对话，然后运行第三个示例，检查缩进偏好是否被召回
+    - 完全结束会话再新建会得到空白工作区，不会继承旧会话的 .memory；本实验请使用“重启进程”
+    - 检查器中，system 的 Memory catalog 是记忆索引；Relevant memory records 才是这次实际加载的正文，缩进问题不应加载饮品偏好的正文
+    - 长期记忆由对话结束后的额外模型调用提取；成功写入时终端显示 [Memory: stored ... records]，不是每次对话都会新增记忆
+    - 最后运行临时指令示例，对比前后的 .memory 记录，确认本次会话限制没有成为长期规则
+    - 记忆检索和提取也会产生模型调用，因此检查器的调用总数可能多于终端中看到的对话轮次
+    - 记忆类型包括 user、feedback、project、reference；记忆作为参考背景使用，当前请求优先于冲突的旧偏好
+s10:
+  verified: true
+  prompts:
+    - 创建四个任务，标题严格使用：编写计算器、编写测试、运行测试、编写说明。先用 create_task 创建全部节点，再用真实返回的 ID 设置依赖：编写测试依赖编写计算器，运行测试依赖编写测试，编写说明依赖编写计算器。用 list_tasks 展示结果。本轮只规划，不认领任务，也不创建项目文件。
+    - 这是依赖约束实验。先查询真实任务 ID，再实际调用 claim_task 尝试认领仍被阻塞的“运行测试”，观察 Blocked by 返回。不修改依赖、不完成前置任务，也不要绕过检查；最后列出任务状态。
+    - 只推进“编写计算器”：认领它，创建 calc.py，实现 add(a,b) 返回 a+b，然后完成这个任务并列出状态。告诉我哪些任务刚解锁。本轮不要推进其他任务。
+    - 从磁盘中恢复任务图，列出所有任务、状态和依赖，不新建任务。从尚未完成且已解锁的任务继续：编写 test_calc.py，验证 add(2,3)==5、add(-1,1)==0；运行 pytest；编写 README.md 简述用法。执行时依次认领、实际完成、再标记完成，遵守现有依赖。最后确认四个任务都 completed。
+  observe:
+    - 按顺序运行前三个示例；四个任务分别保存在 .tasks/task_*.json，可在工作区查看 subject、status、owner 和 blockedBy
+    - create_task 返回随机生成的真实任务 ID；update_task 必须使用这些 ID 建立依赖，不能用任务标题或自行编造的 ID
+    - claim_task 会检查依赖是否完成；尝试认领“运行测试”时，应返回 Blocked by，任务仍为 pending
+    - 状态按 pending → in_progress → completed 推进；先认领，再实际工作，最后 complete_task，标记完成本身不会执行代码
+    - 完成“编写计算器”后，编写测试和编写说明会解锁，但运行测试仍依赖尚未完成的编写测试；blockedBy 记录可以保留，是否阻塞取决于前置任务状态
+    - 运行前三个示例后点击“重启进程”，再运行第四个示例，确认对话清空后仍能读回任务 ID、状态和依赖并继续工作
+    - 本实验使用“重启进程”保留工作区；结束会话后新建会话是空白环境，不会继承旧会话的 .tasks
+    - 任务记录是待办图，不是后台执行器；本章由当前 Agent 调用工具推进，不代表多个任务自动并行运行

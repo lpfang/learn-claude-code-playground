@@ -475,7 +475,7 @@ async def _launch(sid: str, chapter: str, user: User, event: dict, failed_status
         _detach_all(sid)                      # the old container is about to be replaced
         try:
             await _gateway("POST", f"/admin/sessions/{sid}",
-                           json={"user": user.username, "token": token})
+                           json={"user": user.username, "token": token, "chapter": chapter})
             await _gateway("POST", f"/events/{sid}", json=event)
             cid = await asyncio.to_thread(_start_container, sid, chapter, token)
         except Exception as exc:
@@ -546,8 +546,49 @@ async def delete_run(sid: str, user: User = Depends(current_user)):
 
 
 # ------------------------------------------------------------------ terminal
+def _stop_exec_shell(dcli, container_id: str, token: str) -> None:
+    """Stop this shell and its children, identified by an inherited environment tag."""
+    script = (
+        "import os,signal; from pathlib import Path; "
+        f"tag={('LCC_SHELL_TOKEN=' + token).encode()!r}; "
+        "pids=[]\n"
+        "for p in Path('/proc').iterdir():\n"
+        " if not p.name.isdigit(): continue\n"
+        " try:\n"
+        "  if tag in (p/'environ').read_bytes().split(b'\\0'): pids.append(int(p.name))\n"
+        " except (OSError,PermissionError): pass\n"
+        "for pid in pids:\n"
+        " try: os.kill(pid,signal.SIGHUP)\n"
+        " except ProcessLookupError: pass\n"
+    )
+    try:
+        cleanup = dcli.exec_create(container_id, ["python", "-c", script])
+        dcli.exec_start(cleanup["Id"])
+    except docker.errors.APIError:
+        pass  # the container may already have been removed
+
+
+def _open_exec_shell(dcli, container_id: str):
+    token = secrets.token_hex(16)
+    execution = dcli.exec_create(
+        container_id, ["/bin/bash", "--noprofile", "--norc", "-i"],
+        stdin=True, stdout=True, stderr=True, tty=True, workdir="/workspace",
+        environment={"TERM": "xterm-256color", "LCC_SHELL_TOKEN": token,
+                     "PS1": "shell:\\w\\$ "},
+    )
+    try:
+        sock = dcli.exec_start(execution["Id"], tty=True, socket=True)
+    except Exception:
+        _stop_exec_shell(dcli, container_id, token)
+        raise
+    return sock, execution["Id"], token
+
+
 @app.websocket("/api/runs/{sid}/tty")
-async def tty(ws: WebSocket, sid: str):
+async def tty(ws: WebSocket, sid: str, mode: str = "agent"):
+    if mode not in {"agent", "shell"}:
+        await ws.close(code=4400)
+        return
     origin = ws.headers.get("origin", "")
     host = ws.headers.get("host", "")
     if origin and origin.split("://", 1)[-1] != host:
@@ -585,23 +626,36 @@ async def tty(ws: WebSocket, sid: str):
         await ws.close()
         return
 
-    # A dedicated client per terminal: an attach hijacks its HTTP connection,
-    # and sharing the pooled client lets concurrent calls steal that stream.
-    dcli = docker.from_env().api
-    sock = await asyncio.to_thread(
-        dcli.attach_socket, container.id,
-        {"stdin": 1, "stdout": 1, "stderr": 1, "stream": 1, "logs": 1})
-    raw = sock._sock
-    # Attach awaits Docker. Revalidate before registering and starting either pump.
-    if not _user_from_cookie(token):
-        _hard_close(raw)
+    # Opening/registering a stream is serialized with restart/close so no new
+    # attach stream can slip past _detach_all while the container is replaced.
+    exec_id = shell_token = None
+    dcli = docker.from_env(timeout=10).api
+    async with _lock_for(sid):
         try:
-            sock.close()
-        finally:
+            if mode == "shell":
+                sock, exec_id, shell_token = await asyncio.to_thread(
+                    _open_exec_shell, dcli, container.id)
+            else:
+                sock = await asyncio.to_thread(
+                    dcli.attach_socket, container.id,
+                    {"stdin": 1, "stdout": 1, "stderr": 1, "stream": 1, "logs": 1})
+        except docker.errors.APIError:
             dcli.close()
-        await ws.close(code=4401)
-        return
-    _tty_socks.setdefault(sid, set()).add(raw)
+            await ws.send_text(json.dumps({"t": "exit", "code": None,
+                                           "reason": "终端连接失败，请重新连接"}))
+            await ws.close()
+            return
+        raw = sock._sock
+        raw.settimeout(None)  # upgraded PTY streams must survive idle periods
+        if not _user_from_cookie(token):
+            _hard_close(raw)
+            if shell_token:
+                await asyncio.to_thread(_stop_exec_shell, dcli, container.id, shell_token)
+            sock.close()
+            dcli.close()
+            await ws.close(code=4401)
+            return
+        _tty_socks.setdefault(sid, set()).add(raw)
     loop = asyncio.get_running_loop()
     # Bounded: when the browser can't keep up, the reader thread blocks on put,
     # stops reading the attach socket, and the backpressure reaches the sandbox
@@ -641,6 +695,16 @@ async def tty(ws: WebSocket, sid: str):
             if data is None:
                 break
             await ws.send_bytes(data)
+        if exec_id:
+            code = None
+            try:
+                state = await asyncio.to_thread(dcli.exec_inspect, exec_id)
+                code = state.get("ExitCode")
+            except docker.errors.APIError:
+                pass
+            await ws.send_text(json.dumps({"t": "exit", "code": code,
+                                           "reason": "Shell 已退出或沙箱已重启、结束"}))
+            return
         # stream closed: container exited (or detached)
         code = None
         try:
@@ -667,7 +731,10 @@ async def tty(ws: WebSocket, sid: str):
             elif m.get("t") == "r":
                 rows, cols = int(m["r"]), int(m["c"])
                 if 0 < rows < 500 and 0 < cols < 1000:
-                    await asyncio.to_thread(dcli.resize, container.id, rows, cols)
+                    if exec_id:
+                        await asyncio.to_thread(dcli.exec_resize, exec_id, height=rows, width=cols)
+                    else:
+                        await asyncio.to_thread(dcli.resize, container.id, rows, cols)
 
     out_task = asyncio.create_task(pump_out())
     in_task = asyncio.create_task(pump_in())
@@ -694,6 +761,8 @@ async def tty(ws: WebSocket, sid: str):
             sock.close()
         except OSError:
             pass
+        if shell_token:
+            await asyncio.to_thread(_stop_exec_shell, dcli, container.id, shell_token)
         dcli.close()
         _ws_count[sid] -= 1
         try:

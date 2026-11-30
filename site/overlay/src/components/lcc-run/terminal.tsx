@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 
 interface Props {
   sid: string;
+  mode?: "agent" | "shell";
   exitText: (code: number | null) => string;
   onReady: (send: (data: string) => void) => void;
   onExit: () => void;
@@ -11,12 +12,13 @@ interface Props {
 
 /** xterm.js <-> WebSocket <-> sandbox TTY. xterm is imported lazily because
  *  the site is statically pre-rendered, where `window` does not exist. */
-export function Terminal({ sid, exitText, onReady, onExit }: Props) {
+export function Terminal({ sid, mode = "agent", exitText, onReady, onExit }: Props) {
   const box = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let disposed = false;
     let revoked = false;
+    let exited = false;
     let cleanup = () => {};
 
     (async () => {
@@ -39,7 +41,7 @@ export function Terminal({ sid, exitText, onReady, onExit }: Props) {
       fit.fit();
 
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${location.host}/api/runs/${sid}/tty`);
+      const ws = new WebSocket(`${proto}//${location.host}/api/runs/${sid}/tty?mode=${mode}`);
       ws.binaryType = "arraybuffer";
       const send = (d: string) => {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "i", d }));
@@ -62,6 +64,7 @@ export function Terminal({ sid, exitText, onReady, onExit }: Props) {
             return;
           }
           if (msg.t === "exit") {
+            exited = true;
             if (msg.reason) term.write(`\r\n\x1b[33m${msg.reason}\x1b[0m`);
             term.write(`\r\n\x1b[90m[${exitText(msg.code ?? null)}]\x1b[0m\r\n`);
             onExit();
@@ -71,6 +74,7 @@ export function Terminal({ sid, exitText, onReady, onExit }: Props) {
         }
       };
       ws.onclose = (e) => {
+        if (mode === "shell" && !disposed && !exited) onExit();
         if (e.code >= 4400 && !revoked) term.write(`\r\n\x1b[31m[connection refused: ${e.code}]\x1b[0m\r\n`);
       };
       const sub = term.onData(send);
@@ -89,7 +93,7 @@ export function Terminal({ sid, exitText, onReady, onExit }: Props) {
       disposed = true;
       cleanup();
     };
-  }, [sid]);
+  }, [sid, mode]);
 
   return (
     <div className="term">

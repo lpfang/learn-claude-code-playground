@@ -71,6 +71,7 @@ _client: httpx.AsyncClient | None = None
 _registered: set[str] = set()
 _owner: dict[str, str] = {}          # sid -> username (for the per-user cap)
 _tokens: dict[str, str] = {}         # sid -> per-session key the sandbox must present
+_chapters: dict[str, str] = {}       # sid -> course chapter, for model compatibility
 # Active reservations are prepaid in the usage ledger.
 _inflight: dict[int, tuple[str, str | None, int]] = {}
 _next_res = 0
@@ -93,7 +94,7 @@ def _write_json(path: Path, obj: Any) -> None:
 
 def _save_registry() -> None:
     _write_json(_registry_file(), {"sessions": sorted(_registered), "owners": _owner,
-                                   "tokens": _tokens})
+                                   "tokens": _tokens, "chapters": _chapters})
 
 
 # ---------------------------------------------------------------- daily caps
@@ -260,6 +261,7 @@ async def _startup() -> None:
         _registered.update(reg.get("sessions", []))
         _owner.update(reg.get("owners", {}))
         _tokens.update(reg.get("tokens", {}))
+        _chapters.update(reg.get("chapters", {}))
     usage_file = DATA_DIR / "usage.json"
     if usage_file.exists():
         _usage.update(json.loads(usage_file.read_text()))
@@ -356,6 +358,14 @@ async def proxy_messages(sid: str, request: Request):
     requested_model = body.get("model")
     if MODEL_OVERRIDE:
         body["model"] = MODEL_OVERRIDE
+
+    # GLM-5.3 always reasons: its default effort can consume s09's tiny JSON
+    # allowance before extraction/selection produces any text.
+    if (_chapters.get(sid) == "s09" and not body.get("tools")
+            and str(body.get("model", "")).lower().startswith("glm-5.3")):
+        body.setdefault("reasoning_effort", "low")
+        allowance = max(body["max_tokens"], 4096)
+        body["max_tokens"] = min(allowance, MAX_OUTPUT_TOKENS) if MAX_OUTPUT_TOKENS else allowance
 
     out = json.dumps(body, ensure_ascii=False).encode()
     input_bound = await _input_bound(request, body) if limited else 0
@@ -461,6 +471,9 @@ async def register_session(sid: str, request: Request):
         _owner[sid] = user
     if isinstance(token, str) and len(token) >= 16:
         _tokens[sid] = token
+    chapter = reg.get("chapter")
+    if isinstance(chapter, str) and re.fullmatch(r"s[0-9]{2}", chapter):
+        _chapters[sid] = chapter
     _save_registry()
     return {"registered": sid}
 
@@ -471,6 +484,7 @@ async def unregister_session(sid: str, request: Request):
     _registered.discard(sid)
     _owner.pop(sid, None)
     _tokens.pop(sid, None)
+    _chapters.pop(sid, None)
     _save_registry()
     return {"unregistered": sid}
 

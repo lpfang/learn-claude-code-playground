@@ -120,3 +120,14 @@
 .lcc-root .token-bar-item[aria-pressed="true"] { border-color: var(--agent-color); background: var(--agent-bg); }
 .lcc-root .agent-label { color: var(--agent-color); background: var(--agent-bg); border-radius: 4px; padding: 1px 5px; font-size: 11px; white-space: nowrap; }
 .lcc-root .turn { border-left: 3px solid var(--agent-color); }
+
+.lcc-root .terminal-panel { min-width: 0; }
+.lcc-root .terminal-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+.lcc-root .terminal-toolbar [role="group"] { display: flex; gap: 4px; }
+.lcc-root .terminal-toolbar button[aria-pressed="true"] { background: var(--blue-soft); border-color: var(--blue); color: var(--blue); }
+.lcc-root .terminal-pane[hidden] { display: none; }
+.lcc-root .shell-terminal { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.lcc-root .shell-ended { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.lcc-root.shell-window { position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column; gap: 8px; padding: 12px; background: var(--bg); }
+.lcc-root.shell-window .shell-terminal { flex: 1; }
+.lcc-root.shell-window .term { height: auto; flex: 1; min-height: 0; }

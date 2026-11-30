@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useLocale } from "@/lib/i18n";
 import { api, ApiError, type GatewayEvent } from "./api";
-import { Terminal } from "./terminal";
+import { TerminalPanel } from "./terminal-panel";
 import { Inspector } from "./inspector";
 import { Files } from "./files";
 import "@xterm/xterm/css/xterm.css";
@@ -248,9 +248,10 @@ export function RunTab({ version }: { version: string }) {
               ))}
             </div>
           )}
-          <Terminal
+          <TerminalPanel
             key={`${active.sid}-${termKey}`}
             sid={active.sid}
+            stopped={stopped}
             exitText={t.exitText}
             onReady={(send) => (sendRef.current = send)}
             onExit={() => setExited(true)}
